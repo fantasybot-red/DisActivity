@@ -104,6 +104,7 @@ class FakeSocket {
 
 interface Rig {
   c: Controller
+  assetCache: AssetCache
   storage: MemStorage
   clock: FakeClock
   sockets: FakeSocket[]
@@ -150,9 +151,10 @@ function makeRig(existing?: MemStorage, clock?: FakeClock, session?: MemStorage)
     getUser: async () => ({ id: '42', username: 'me', avatar: null }),
     resolveExternalAssets: (input) => apiState.externalImpl(input),
   }
+  const assetCache = new AssetCache(session, () => clk.now())
   const deps: ControllerDeps = {
     storage,
-    assetCache: new AssetCache(session, () => clk.now()),
+    assetCache,
     api,
     clock: clk,
     random: () => 0.5,
@@ -168,7 +170,7 @@ function makeRig(existing?: MemStorage, clock?: FakeClock, session?: MemStorage)
     openTab: async (url) => void tabs.push(url),
     redirectUri: REDIRECT,
   }
-  return { c: new Controller(deps), storage, clock: clk, sockets, tabs, alarms, api: apiState }
+  return { c: new Controller(deps), assetCache, storage, clock: clk, sockets, tabs, alarms, api: apiState }
 }
 
 const YOUTUBE = 'https://youtube.com/watch?v=private-query'
@@ -588,7 +590,7 @@ function cacheSession() {
   return { session, written: written.promise }
 }
 
-test('external image URLs resolve via API with the bearer token and are cached', async () => {
+test('external image URLs resolve via API with the bearer token and are cached', { timeout: 5_000 }, async (t) => {
   const { session, written } = cacheSession()
   const rig = makeRig(undefined, undefined, session)
   const socket = await signIn(rig)
@@ -601,12 +603,18 @@ test('external image URLs resolve via API with the bearer token and are cached',
   }
   await visitYouTube(rig)
   await written
+  const cached = Promise.withResolvers<string | undefined>()
+  const get = rig.assetCache.get.bind(rig.assetCache)
+  t.mock.method(rig.assetCache, 'get', (clientId: string, url: string) => {
+    const result = get(clientId, url)
+    void result.then(cached.resolve, cached.reject)
+    return result
+  })
   rig.c.updateActiveTab(null)
   rig.c.updateActiveTab(YOUTUBE)
   rig.clock.advance(2000)
-  await tick()
+  assert.equal(await cached.promise, 'mp:external/h/a.jpg')
   rig.clock.advance(2000)
-  await tick()
   assert.equal(calls, 1)
   assert.equal(socket.sent.filter((p) => p.op === 3).at(-1)!.d.activities[0].assets.large_image, 'mp:external/h/a.jpg')
 })
