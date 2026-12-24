@@ -1,86 +1,68 @@
-# Discord OAuth2 RPC — Chrome extension ( POC )
+# DisActivity
 
-A Manifest V3 extension base on [aiko-chan-ai/Discord-OAuth2-RPC](https://github.com/aiko-chan-ai/Discord-OAuth2-RPC). Configure a Discord application, authorize your account, and publish browser activity using templates. 
+DisActivity is a Chrome extension that shows what you’re doing in your active tab as Discord Rich Presence. Connect your own Discord application once, then click the toolbar icon to preview the activity sent to Discord.
 
-## Build and install
+**Sharing starts automatically when you connect.** Depending on the site, your activity can include a video title, channel, artist, playback progress, links, search terms, page titles, or account names. Choose **Disconnect** to stop sharing.
 
-Use Chrome 120 or newer and a Node.js version supported by Vite 8.
+## Install
+
+Use Chrome 120 or newer. You don’t need to build DisActivity locally.
+
+1. Download `crx-disactivity-*.zip` from [GitHub Releases](https://github.com/fantasybot-red/DisActivity/releases) and extract it to a permanent folder.
+2. Open `chrome://extensions` and turn on **Developer mode**.
+3. Click **Load unpacked** and select the extracted folder containing `manifest.json`.
+4. Pin **DisActivity** to the toolbar. Setup opens on first install. Click the toolbar icon to reopen it.
+
+For updates, replace the files in the same folder and click **Reload** on the extension card. Moving the folder can change the extension ID and your OAuth redirect URL.
+
+## Connect Discord
+
+1. Create or select an application in the [Discord Developer Portal](https://discord.com/developers/applications). Make sure it has **Social SDK** access.
+2. In DisActivity, copy the **Redirect URL**. In the portal, go to **OAuth2 → Redirects → Add Redirect**, paste the exact URL, and save changes.
+3. Enter the **Application ID** and **Client Secret** in DisActivity. Both are required. Click **Save and authorize** and complete Discord’s consent flow.
+4. Open a supported website and click the DisActivity icon. The preview shows the site, activity details, artwork, progress, and links when available.
+
+Use a dedicated application you control. DisActivity stores the client secret and OAuth tokens locally without encryption. Anyone with access to your browser profile may be able to read them. Never enter a bot token or Discord account token.
+
+## When you switch apps
+
+**Show status when Chrome loses focus** is the only setting. It’s on by default.
+
+- **On:** Discord keeps showing your last activity while you use another app. DisActivity pauses page reads until you return to Chrome.
+- **Off:** DisActivity clears your status when Chrome loses focus and restores it when you return.
+
+Closing the tracked tab, leaving the supported page, or switching to an unsupported, internal, or incognito page clears the previous activity. The last activity is kept in memory, not restored from a browsing history after a worker restart.
+
+## Website support and privacy
+
+DisActivity builds [PreMiD Activities](https://github.com/PreMiD/Activities) from a pinned Git submodule and loads the matching local bundle only when you visit a supported site. It uses **your** Discord application ID for every site. Chrome grants access to HTTPS sites through `https://*/*`; the worker checks the active site against the catalog before reading its top frame. No executable code is downloaded at runtime.
+
+- **YouTube** uses the bundled PreMiD activity when its DOM reader recognizes the public player, with a local fallback. On eligible videos, DisActivity adds a thumbnail, a watch link, and a channel link when available, without playlist or tracking parameters.
+- **Netflix** uses the bundled PreMiD activity for browsing and a local playback reader for the title, episode, timer, and **Watch on Netflix** link. It does not call Netflix’s private metadata API.
+- **Other supported sites** can use a bundled website activity, player metadata, or both. If the activity supplies buttons, DisActivity passes through up to two HTTPS links to that service, with query strings and fragments removed. When no details are available, Discord shows the site name and, when accepted, its logo. Do not rely on the extension to identify all private content.
+- **The popup is a preview.** Discord controls how artwork, buttons, and timestamps appear to other users. If your profile shows nothing, check Discord’s activity privacy settings and Chrome’s site access for DisActivity.
+
+## Releases
+
+Pushing a `v*` tag, such as `v1.0.1`, runs the [release workflow](.github/workflows/release.yml). GitHub Actions checks out the pinned PreMiD submodule, builds and tests the extension, and attaches the ZIP to the GitHub Release. Set the package version in `package.json` and `package-lock.json` before tagging so the ZIP filename matches the release.
+
+## Development
+
+For an optional local development build, use Node.js 24 LTS:
 
 ```sh
-npm install
+git submodule update --init --recursive
+npm ci
 npm run build
+npm test
 ```
 
-1. Open `chrome://extensions` and enable **Developer mode**.
-2. Choose **Load unpacked** and select this project's `dist` folder.
-3. Right-click the extension's toolbar icon and choose **Open settings side panel**. The setup form displays the callback URL for the installed extension ID.
-4. A normal click on the toolbar icon toggles tracking on or off. Tracking starts off; turning it off hides the activity without deleting the OAuth session.
+The build regenerates the website catalog and local bundles from `vendor/PreMiD-Activities`, then writes an unpacked extension to `dist/` and a distributable `release/crx-disactivity-<version>.zip`. Run `npm run bundle:premid` to regenerate just the catalog and bundles.
 
-Use `npm run dev` for development. Production builds are preferable when configuring the final redirect URL. An extension's ID can change when loaded from a different location or installed differently; always copy the callback shown by the installed extension.
+To update the source, check out a reviewed upstream commit in `vendor/PreMiD-Activities`, stage the new pin with `git add vendor/PreMiD-Activities`, then rebuild and test. The build requires a clean submodule checkout matching that pin.
 
-## Configure Discord
+The compiler groups compatible `presence.ts` scripts into 32 local bundles. Chrome loads the matching bundle on demand and reuses the selected reader for that document. The runtime supports asynchronous `UpdateData`, `setActivity`, `clearActivity`, default settings, English strings, and bundled PreMiD helpers. It does not reproduce the full PreMiD runtime. See [excluded activities](scripts/unsupported-activities.json) for scripts requiring other capabilities. Review source changes before distributing a new snapshot; the compiler’s filter is not a security sandbox.
 
-1. Create or open an application in the [Discord Developer Portal](https://discord.com/developers/applications).
-2. Enable the application's **Social SDK** access, following Discord's current eligibility and registration requirements.
-3. Under **OAuth2**, enable **Public Client**. This extension uses authorization code flow with PKCE; a client secret is not needed for the intended public-client setup.
-4. Copy the callback URL from the side panel and register it exactly as a redirect uri in the Discord portal. The extension does not silently substitute another URL.
+## Credits and licensing
 
-5. Enter the application's **Client ID** in the extension and save it. Do not enter a bot token or your Discord account token.
-6. Authorize in the Discord tab and let the callback page complete sign-in.
-7. Save an activity template and enable tracking. Clear the activity or turn off tracking to hide it without signing out; disconnect to remove the saved OAuth session.
-
-The requested scopes follow the reference's public-client Social SDK example: `openid sdk.social_layer_presence`.
-
-## Browser tracking and templates
-
-Click the toolbar icon to toggle tracking. Use its right-click menu to open settings in the side panel. When enabled, tracking follows the active tab of the focused normal Chrome window. **Hide when Chrome loses focus** is on by default. Turn it off to keep showing the last eligible tab while using another application. Incognito windows and internal browser/extension pages always hide the activity. Refocusing an eligible tab updates the activity.
-
-Text and image fields accept these parameters:
-
-| Parameter | Value |
-| --- | --- |
-| `{tab_title}` | Active tab title |
-| `{tab_favicon}` | Google S2 raster site icon, requested at 128px |
-| `{tab_icon_large}` | Icon Horse PNG site icon, requested at 128px |
-| `{tab_count}` | Tab count across normal, non-incognito windows |
-| `{window_count}` | Normal, non-incognito window count |
-| `{window_tab_count}` | Tab count in the focused window |
-| `{tab_hostname}` | Active tab hostname |
-| `{tab_origin}` | Active tab origin without its path or query |
-| `{tab_url}` | Full active tab URL, only when URL sharing is enabled |
-| `{browser_elapsed}` | Time since the browser-session baseline |
-| `{tab_elapsed}` | Time since the tab was created or first observed |
-| `{active_elapsed}` | Time since the current tab became active |
-
-`{tab_favorite_icon}` and `{tab_fravirte_icon}` are accepted aliases for `{tab_favicon}`. Google S2 returns a raster image even when a site's source icon is SVG or ICO. `{tab_icon_large}` uses [Icon Horse](https://icon.horse/) with its 128px PNG endpoint. Requested size does not guarantee a native high-resolution source; providers may return a smaller icon or a placeholder. Local/private hosts are not sent to these services. Missing usable values are empty. Text values update on browser events, not as a second-by-second stopwatch. Unknown parameters remain visible as literal text.
-
-For example, use `Browsing {tab_hostname}` as the activity name and `{tab_title}` as the details. A favicon URL can go in the large image field. Arbitrary HTTPS image URLs use Discord's external-assets endpoint; availability still depends on Discord accepting the image.
-
-Configure up to two Discord link buttons with a label and an HTTP(S) URL. Their fields can use parameters too. A `{tab_url}` button is omitted while full URL sharing is off.
-
-The activity template's start and optional end fields control the timer directly. Leave both blank to hide it. They accept epoch milliseconds, an ISO date/time with an explicit timezone (for example `2026-11-20T12:00:00+07:00`), or one of these exact parameters:
-
-- `{browser_started_at}`
-- `{tab_opened_at}`
-- `{tab_active_at}`
-
-An end must be after the start. Discord can display a countdown when an end is provided. These timestamp parameters belong in the timestamp fields, not image or link fields.
-
-Chrome does not provide an exact historical creation time for tabs that already existed when tracking started. Session timestamps survive worker suspension, but a new browser session resets them. Extension reloads or installation during an existing session can establish a new baseline.
-
-## Background behavior
-
-The service worker owns token refresh, gateway heartbeats, reconnect attempts, browser observation, and presence updates. Closing the side panel does not intentionally disconnect it. Switching focus away from Chrome hides the activity when **Hide when Chrome loses focus** is enabled. Chrome must remain running with the extension enabled; a service worker is not a separate operating-system daemon. Browser shutdown, extension reloads, sleep, loss of network, and Discord service changes may interrupt presence. Saved connection preferences allow recovery when Chrome wakes the worker.
-
-Chrome's WebSocket service-worker support is described in the [Chrome WebSocket guide](https://developer.chrome.com/docs/extensions/how-to/web-platform/websockets).
-
-## Implementation
-
-- `src/ui/`, `src/sidepanel/`: Chakra UI settings, activity templates, tracking controls, and preview.
-- `callback.html`, `src/callback/`: OAuth redirect landing page.
-- `src/background/`: worker-managed OAuth, storage, and status lifecycle.
-- `src/shared/`: typed interface between extension pages and the worker.
-- `src/lib/`: native-fetch API client and protocol helpers.
-- `manifest.config.ts`: extension permissions and entry points.
-
-The REST client is a new native `fetch` implementation accepting API paths; the reference repository's request client is not imported. Real-time presence uses a separate browser WebSocket connection to `gateway.gaming-sdk.com`, matching the reference's OAuth Social SDK example rather than the normal bot gateway.
+DisActivity uses the [MIT license](LICENSE). The Discord connection is based on [Discord-OAuth2-RPC](https://github.com/aiko-chan-ai/Discord-OAuth2-RPC). PreMiD-derived code and metadata are covered by [MPL 2.0](public/PreMiD-LICENSE.txt). See the [catalog attribution](public/PreMiD-CATALOG.txt) and [source notices](public/PreMiD-NOTICE.txt).

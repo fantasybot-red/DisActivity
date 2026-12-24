@@ -1,14 +1,5 @@
-import { normalizeActivity } from '../lib/activity.ts'
 import type { PendingAuth } from '../lib/pkce.ts'
-import { ACTIVITY_TYPES, DEFAULT_ACTIVITY, DEFAULT_SETTINGS, DEFAULT_TRACKING } from '../shared/types.ts'
-import type {
-  Activity,
-  ActivityButton,
-  ConnectionState,
-  Settings,
-  SnapshotUser,
-  TrackingSettings,
-} from '../shared/types.ts'
+import type { ConnectionState, Settings, SnapshotUser } from '../shared/types.ts'
 
 export interface Credentials {
   accessToken: string
@@ -27,23 +18,18 @@ export interface Status {
 /** Everything persisted in chrome.storage.local (one key per field). */
 export interface Stored {
   settings: Settings
-  activity: Activity
-  activityEnabled: boolean
   credentials: Credentials | null
   user: SnapshotUser | null
   pending: PendingAuth | null
   /** The user wants the gateway connected (survives worker restarts). */
   desired: boolean
   status: Status
-  /** Tracking preferences only; browser/tab data is never persisted here. */
-  tracking: TrackingSettings
+  showOnUnfocus: boolean
 }
 
 export const STORED_KEYS: ReadonlyArray<keyof Stored> = [
-  'tracking',
   'settings',
-  'activity',
-  'activityEnabled',
+  'showOnUnfocus',
   'credentials',
   'user',
   'pending',
@@ -69,93 +55,7 @@ function str(value: unknown): string {
 
 export function parseSettings(value: unknown): Settings {
   const r = rec(value)
-  return r ? { clientId: str(r.clientId), clientSecret: str(r.clientSecret) } : { ...DEFAULT_SETTINGS }
-}
-
-/**
- * Lenient parse for stored data: unknown/invalid fields fall back to defaults.
- * Unknown extras (e.g. fields from older builds) are ignored, not migrated.
- */
-export function parseTracking(value: unknown): TrackingSettings {
-  const r = rec(value)
-  if (!r) return { ...DEFAULT_TRACKING }
-  return {
-    enabled: r.enabled === true,
-    allowUrlSharing: r.allowUrlSharing === true,
-    // Defaults to true: anything but an explicit `false` keeps hiding on unfocus.
-    hideOnUnfocus: r.hideOnUnfocus !== false,
-  }
-}
-
-/**
- * Strict parse for commands. Returns the settings, or an error message that is
- * safe to show to the user. Wrong types are rejected rather than defaulted.
- * Only the three real fields are read; legacy fields (showTimer, timerMode, ...)
- * are ignored. The timer lives solely in the activity's timestamp templates.
- */
-export function validateTracking(value: unknown): { ok: true; tracking: TrackingSettings } | { ok: false; error: string } {
-  const r = rec(value)
-  if (!r) return { ok: false, error: 'Tracking settings are invalid.' }
-  if (
-    typeof r.enabled !== 'boolean' ||
-    typeof r.allowUrlSharing !== 'boolean' ||
-    (r.hideOnUnfocus !== undefined && typeof r.hideOnUnfocus !== 'boolean')
-  ) {
-    return { ok: false, error: 'Tracking settings are invalid.' }
-  }
-  return {
-    ok: true,
-    tracking: {
-      enabled: r.enabled,
-      allowUrlSharing: r.allowUrlSharing,
-      hideOnUnfocus: r.hideOnUnfocus !== false,
-    },
-  }
-}
-
-/** Compatibility wrapper: null when invalid. */
-export function parseTrackingStrict(value: unknown): TrackingSettings | null {
-  const result = validateTracking(value)
-  return result.ok ? result.tracking : null
-}
-
-function parseButtons(value: unknown): ActivityButton[] | undefined {
-  if (!Array.isArray(value)) return undefined
-  const out: ActivityButton[] = []
-  for (const item of value.slice(0, 2)) {
-    const r = rec(item)
-    if (r && typeof r.label === 'string' && typeof r.url === 'string') out.push({ label: r.label, url: r.url })
-  }
-  return out.length > 0 ? out : undefined
-}
-
-export function parseActivity(value: unknown): Activity {
-  try {
-    return normalizeActivity(value)
-  } catch {
-    const r = rec(value)
-    if (!r) return { ...DEFAULT_ACTIVITY }
-    // Keep the stored draft as far as it is usable (name may be empty).
-    const type = typeof r.type === 'number' && ACTIVITY_TYPES.includes(r.type as Activity['type']) ? (r.type as Activity['type']) : 0
-    const draft: Activity = {
-      name: str(r.name),
-      type,
-      details: str(r.details),
-      state: str(r.state),
-      largeImage: str(r.largeImage),
-      largeText: str(r.largeText),
-      smallImage: str(r.smallImage),
-      smallText: str(r.smallText),
-    }
-    const buttons = parseButtons(r.buttons)
-    if (buttons) draft.buttons = buttons
-    const ts = rec(r.timestamps)
-    if (ts && (typeof ts.start === 'string' || typeof ts.end === 'string')) {
-      // Raw template strings only (no tab data); validated again at send time.
-      draft.timestamps = { start: str(ts.start), end: str(ts.end) }
-    }
-    return draft
-  }
+  return r ? { clientId: str(r.clientId).trim(), clientSecret: str(r.clientSecret).trim() } : { clientId: '', clientSecret: '' }
 }
 
 export function parseCredentials(value: unknown): Credentials | null {
@@ -213,13 +113,11 @@ export async function loadStored(storage: StorageLike): Promise<Stored> {
   const raw = await storage.get([...STORED_KEYS])
   return {
     settings: parseSettings(raw.settings),
-    activity: parseActivity(raw.activity),
-    activityEnabled: raw.activityEnabled === true,
     credentials: parseCredentials(raw.credentials),
     user: parseUser(raw.user),
     pending: parsePending(raw.pending),
     desired: raw.desired === true,
     status: parseStatus(raw.status),
-    tracking: parseTracking(raw.tracking),
+    showOnUnfocus: raw.showOnUnfocus !== false,
   }
 }

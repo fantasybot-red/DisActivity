@@ -1,0 +1,3 @@
+[submodule "vendor/PreMiD-Activities"]
+	path = vendor/PreMiD-Activities
+	url = https://github.com/PreMiD/Activities.git

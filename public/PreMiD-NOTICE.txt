@@ -1,0 +1,8 @@
+Rich presence includes code adapted from PreMiD Activities (Mozilla Public License 2.0):
+https://github.com/PreMiD/Activities/tree/ad41ac651c1aa5ad7e1c985d801f4d6b0bdb1c36/websites
+Adaptations: Y/YouTube, N/Netflix, S/Spotify.
+Corresponding source: vendor/PreMiD-Activities (pinned submodule), scripts/ (build-time compatibility and runtime), and src/presence/ (local readers).
+https://github.com/fantasybot-red/DisActivity
+License: PreMiD-LICENSE.txt
+
+See PreMiD-CATALOG.txt for the separate website metadata snapshot.

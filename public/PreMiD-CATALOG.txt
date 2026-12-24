@@ -1,0 +1,3 @@
+PreMiD Activities catalog source: https://github.com/PreMiD/Activities/tree/ad41ac651c1aa5ad7e1c985d801f4d6b0bdb1c36/websites
+Corresponding source form: src/data/premid.json in the DisActivity extension source repository.
+License: PreMiD-LICENSE.txt

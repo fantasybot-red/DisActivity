@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
-import { buildClearPresence, buildPresence, classifyImage, externalUrls, normalizeActivity } from '../src/lib/activity.ts'
+import { buildClearPresence, buildPresence } from '../src/lib/activity.ts'
 import { ApiError, createClient, resolvePath } from '../src/lib/fetch-client.ts'
 import {
   buildAuthorizeUrl,
@@ -13,7 +13,7 @@ import {
 } from '../src/lib/pkce.ts'
 import { isExtensionPath, isExtensionPageUrl } from '../src/lib/urls.ts'
 import { isSenderAllowed } from '../src/background/sender.ts'
-import { mapTokenError, parseTokenResponse } from '../src/lib/discord-api.ts'
+import { createDiscordApi, mapTokenError, parseTokenResponse } from '../src/lib/discord-api.ts'
 import { FatalError, TransientError, UserError } from '../src/lib/errors.ts'
 
 const ID_A = 'a'.repeat(32)
@@ -221,9 +221,9 @@ test('token response parsing keeps previous refresh token when not rotated', () 
   assert.throws(() => parseTokenResponse({ access_token: 'a', token_type: 'mac' }, 0, null), UserError)
 })
 
-test('token error mapping: public-client hint, transient, fatal refresh', () => {
+test('token error mapping: application hint, transient, fatal refresh', () => {
   const invalidClient = new ApiError('http', 'x', 401, 'invalid_client')
-  assert.match(mapTokenError(invalidClient, 'exchange').message, /Public Client/)
+  assert.match(mapTokenError(invalidClient, 'exchange').message, /client secret/)
   assert.ok(mapTokenError(invalidClient, 'exchange') instanceof UserError)
   assert.ok(mapTokenError(invalidClient, 'refresh') instanceof FatalError)
   assert.ok(mapTokenError(new ApiError('http', 'x', 429), 'refresh') instanceof TransientError)
@@ -234,64 +234,29 @@ test('token error mapping: public-client hint, transient, fatal refresh', () => 
   assert.ok(mapTokenError(new ApiError('network', 'x'), 'exchange') instanceof UserError)
 })
 
-// ---- activity ----------------------------------------------------------------
-
-const baseActivity = { name: 'Game', type: 0 as const, details: 'd', state: 's', largeImage: '', largeText: '', smallImage: '', smallText: '' }
-
-test('normalizeActivity validates and trims', () => {
-  assert.equal(normalizeActivity({ ...baseActivity, name: '  Game  ' }).name, 'Game')
-  assert.throws(() => normalizeActivity({ ...baseActivity, name: '' }), UserError)
-  assert.throws(() => normalizeActivity({ ...baseActivity, type: 4 }), UserError)
-  assert.throws(() => normalizeActivity({ ...baseActivity, type: 1 }), UserError)
-  assert.throws(() => normalizeActivity({ ...baseActivity, details: 'x'.repeat(129) }), UserError)
-  assert.throws(() => normalizeActivity({ ...baseActivity, largeImage: 'http://x.com/a.png' }), UserError)
-  assert.throws(() => normalizeActivity({ ...baseActivity, largeImage: 'ftp:foo' }), UserError)
-  assert.throws(() => normalizeActivity(null), UserError)
+test('OAuth exchange and refresh send the required secret only in the token request body', async () => {
+  const bodies: URLSearchParams[] = []
+  const api = createDiscordApi({ now: () => 0, fetch: async (url, options) => {
+    assert.equal(String(url), 'https://discord.com/api/oauth2/token')
+    bodies.push(new URLSearchParams(String(options?.body)))
+    return Response.json({ access_token: 'test' })
+  } })
+  const common = { clientId: '111111111111111111', clientSecret: 'my-test-secret', signal: new AbortController().signal }
+  await api.exchangeCode({ ...common, code: 'code', verifier: 'verifier', redirectUri: 'chrome-extension://test/callback.html' })
+  await api.refresh({ ...common, refreshToken: 'refresh', accessToken: null })
+  assert.deepEqual(bodies.map((form) => form.get('grant_type')), ['authorization_code', 'refresh_token'])
+  assert.deepEqual(bodies.map((form) => form.get('client_secret')), ['my-test-secret', 'my-test-secret'])
+  assert.equal(bodies[0].get('code_verifier'), 'verifier')
 })
 
-test('image classification: keys pass through, CDN proxied, other https external', () => {
-  assert.deepEqual(classifyImage(''), { kind: 'none' })
-  assert.deepEqual(classifyImage('my_asset'), { kind: 'asset', value: 'my_asset' })
-  assert.deepEqual(classifyImage('373370493127884800'), { kind: 'asset', value: '373370493127884800' })
-  assert.deepEqual(classifyImage('mp:external/abc/x.png'), { kind: 'asset', value: 'mp:external/abc/x.png' })
-  assert.deepEqual(classifyImage('spotify:abc'), { kind: 'asset', value: 'spotify:abc' })
-  assert.deepEqual(classifyImage('external/abc/x.png'), { kind: 'asset', value: 'mp:external/abc/x.png' })
-  assert.deepEqual(classifyImage('https://cdn.discordapp.com/attachments/1/2/a.png'), { kind: 'asset', value: 'mp:attachments/1/2/a.png' })
-  assert.deepEqual(classifyImage('https://assets.ppy.sh/a.jpg'), { kind: 'external', url: 'https://assets.ppy.sh/a.jpg' })
-  assert.throws(() => classifyImage('https://u:p@x.com/a.png'), UserError)
-})
-
-test('presence payload shape (op 3) with application_id, session_id and assets', () => {
-  const activity = normalizeActivity({
-    ...baseActivity,
-    largeImage: 'https://assets.ppy.sh/a.jpg',
-    largeText: 'LT',
-    smallImage: 'key',
-    smallText: 'ST',
+test('website presence is one activity for the configured application', () => {
+  const input = { name: 'YouTube', clientId: '111111111111111111', sessionId: 'sess', createdAt: 5 }
+  const payload = buildPresence({ ...input, image: 'mp:external/logo.png' })
+  assert.deepEqual(payload, {
+    activities: [{ application_id: input.clientId, session_id: 'sess', name: 'YouTube', details: 'YouTube', type: 0,
+      platform: 'desktop', created_at: 5, assets: { large_image: 'mp:external/logo.png', large_text: 'YouTube' } }],
+    afk: false, since: 0, status: 'online',
   })
-  assert.deepEqual(externalUrls(activity), ['https://assets.ppy.sh/a.jpg'])
-  const resolved = new Map([['https://assets.ppy.sh/a.jpg', 'mp:external/h/a.jpg']])
-  assert.deepEqual(buildPresence({ activity, clientId: '111111111111111111', sessionId: 'sess', resolved, createdAt: 5 }), {
-    activities: [
-      {
-        application_id: '111111111111111111',
-        name: 'Game',
-        type: 0,
-        session_id: 'sess',
-        platform: 'desktop',
-        created_at: 5,
-        state: 's',
-        details: 'd',
-        assets: { large_image: 'mp:external/h/a.jpg', large_text: 'LT', small_image: 'key', small_text: 'ST' },
-      },
-    ],
-    afk: false,
-    since: 0,
-    status: 'online',
-  })
-  assert.throws(() => buildPresence({ activity, clientId: '1', sessionId: 's', resolved: new Map(), createdAt: 0 }), UserError)
+  assert.equal('assets' in buildPresence(input).activities[0], false)
   assert.deepEqual(buildClearPresence(), { activities: [], afk: false, since: 0, status: 'online' })
-  const minimal = buildPresence({ activity: normalizeActivity({ ...baseActivity, details: '', state: '' }), clientId: '1', sessionId: 's', resolved: new Map(), createdAt: 0 })
-  assert.equal('assets' in minimal.activities[0], false)
-  assert.equal('state' in minimal.activities[0], false)
 })

@@ -9,7 +9,7 @@ import { SupersededError, TransientError } from '../src/lib/errors.ts'
 import type { Clock, SocketHandlers } from '../src/lib/gateway.ts'
 import { buildAuthorizeUrl } from '../src/lib/pkce.ts'
 import { ALARM_RECOVER, ALARM_REFRESH } from '../src/lib/constants.ts'
-import { DEFAULT_TRACKING } from '../src/shared/types.ts'
+import { matchWebsite } from '../src/lib/premid.ts'
 
 const ID = 'e'.repeat(32)
 const REDIRECT = `chrome-extension://${ID}/callback.html`
@@ -171,26 +171,12 @@ function makeRig(existing?: MemStorage, clock?: FakeClock, session?: MemStorage)
   return { c: new Controller(deps), storage, clock: clk, sockets, tabs, alarms, api: apiState }
 }
 
-export const CTX = {
-  focused: true,
-  trackable: true,
-  tabTitle: 'Tab Title',
-  tabUrl: 'https://example.com/path',
-  tabOrigin: 'https://example.com',
-  tabHostname: 'example.com',
-  tabFavicon: '',
-  tabCount: 3,
-  windowCount: 1,
-  windowTabCount: 3,
-  browserStartedAt: NOW0 - 5000,
-  tabOpenedAt: NOW0 - 3000,
-  tabActiveAt: NOW0 - 1000,
-}
+const YOUTUBE = 'https://youtube.com/watch?v=private-query'
+const LOGO = matchWebsite(YOUTUBE)!.logo
+const SECRET = 'local-app-secret'
 
-/** Opt in to tracking with a focused, trackable tab (presence needs both). */
-async function enableTracking(rig: Rig, ctx: Partial<typeof CTX> = {}) {
-  await rig.c.saveTrackingSettings({ ...DEFAULT_TRACKING, enabled: true })
-  rig.c.updateBrowserContext({ ...CTX, ...ctx })
+async function visitYouTube(rig: Rig) {
+  rig.c.updateActiveTab(YOUTUBE)
   await tick()
 }
 
@@ -204,7 +190,7 @@ function callbackFor(tabUrl: string, overrides: Record<string, string> = {}) {
 }
 
 /** Full happy path: settings -> startAuth -> callback -> gateway READY. */
-async function signIn(rig: Rig, secret = ''): Promise<FakeSocket> {
+async function signIn(rig: Rig, secret = SECRET): Promise<FakeSocket> {
   await rig.c.init()
   await rig.c.saveSettings({ clientId: APP, clientSecret: secret })
   await rig.c.startAuth()
@@ -224,7 +210,7 @@ test('full flow: authorize URL, exchange with PKCE, identify with Bearer, presen
   assert.equal(authUrl.searchParams.get('redirect_uri'), REDIRECT)
   assert.equal(authUrl.searchParams.get('scope'), 'openid sdk.social_layer_presence')
   assert.equal(rig.api.exchange[0].redirectUri, REDIRECT)
-  assert.equal(rig.api.exchange[0].clientSecret, undefined, 'public client: no secret sent')
+  assert.equal(rig.api.exchange[0].clientSecret, SECRET)
   assert.ok(rig.api.exchange[0].verifier.length >= 43)
 
   assert.equal(socket.url, 'wss://gateway.gaming-sdk.com/?v=9&encoding=json')
@@ -235,6 +221,7 @@ test('full flow: authorize URL, exchange with PKCE, identify with Bearer, presen
 
   const snap = rig.c.snapshot()
   assert.equal(snap.connection, 'connected')
+  assert.equal(snap.activityName, null)
   assert.equal(snap.hasCredentials, true)
   assert.deepEqual(snap.user, { id: '42', username: 'me', avatar: null })
   assert.equal(snap.redirectUri, REDIRECT)
@@ -242,24 +229,26 @@ test('full flow: authorize URL, exchange with PKCE, identify with Bearer, presen
   assert.ok(rig.alarms.has(ALARM_RECOVER))
   assert.ok(rig.alarms.has(ALARM_REFRESH))
 
-  await enableTracking(rig)
-  await rig.c.setActivity({ name: 'Game', type: 0, details: 'd', state: 's', largeImage: 'key', largeText: '', smallImage: '', smallText: '' })
-  await tick()
-  rig.clock.advance(2000)
-  await tick()
+  assert.equal(snap.hasClientSecret, true)
+  assert.equal(authUrl.searchParams.has('client_secret'), false)
+  assert.equal(JSON.stringify(snap).includes(SECRET), false)
+  await visitYouTube(rig)
   const presence = socket.sent.filter((p) => p.op === 3).at(-1)!
+  assert.equal(presence.d.activities.length, 1)
   assert.equal(presence.d.activities[0].application_id, APP)
   assert.equal(presence.d.activities[0].session_id, 'sess1')
-  assert.equal(presence.d.activities[0].assets.large_image, 'key')
-  await rig.c.clearActivity()
-  await tick()
+  assert.equal(presence.d.activities[0].details, 'YouTube')
+  assert.equal(rig.c.snapshot().activityName, 'YouTube')
+  assert.doesNotMatch(JSON.stringify(presence), /private-query|youtube\.com/)
+  rig.c.updateActiveTab('https://example.invalid/private-query')
+  assert.equal(rig.c.snapshot().activityName, null)
   assert.deepEqual(socket.sent.filter((p) => p.op === 3).at(-1)!.d.activities, [], 'clearing is immediate, never rate limited')
 })
 
 test('state is consumed once; replay, wrong state and foreign callback are rejected', async () => {
   const rig = makeRig()
   await rig.c.init()
-  await rig.c.saveSettings({ clientId: APP, clientSecret: '' })
+  await rig.c.saveSettings({ clientId: APP, clientSecret: SECRET })
   await rig.c.startAuth()
   const url = rig.tabs[0]
   const bad = await rig.c.handle({ ns: 'discord-rpc/v1', type: 'completeAuth', callbackUrl: callbackFor(url, { state: 'wrong' }) })
@@ -278,11 +267,11 @@ test('state is consumed once; replay, wrong state and foreign callback are rejec
 test('validated cancellation consumes pending once without exchanging or exposing provider text in status', async () => {
   const rig = makeRig()
   await rig.c.init()
-  await rig.c.saveSettings({ clientId: APP, clientSecret: '' })
+  await rig.c.saveSettings({ clientId: APP, clientSecret: SECRET })
   await rig.c.startAuth()
   const state = new URL(rig.tabs[0]).searchParams.get('state')!
   const callback = `${REDIRECT}?${new URLSearchParams({ error: 'access_denied', error_description: 'private provider detail', state })}`
-  await assert.rejects(rig.c.completeAuth(callback), /Discord authorization failed: access_denied \(private provider detail\)/)
+  await assert.rejects(rig.c.completeAuth(callback), /^UserError: Discord authorization failed: access_denied$/)
   assert.equal(rig.storage.data.pending, null)
   assert.equal(rig.c.snapshot().connection, 'error')
   assert.equal(JSON.stringify(rig.c.snapshot()).includes('private provider detail'), false)
@@ -293,7 +282,7 @@ test('validated cancellation consumes pending once without exchanging or exposin
 test('expired cancellation is rejected; unrelated and missing states preserve pending', async () => {
   const rig = makeRig()
   await rig.c.init()
-  await rig.c.saveSettings({ clientId: APP, clientSecret: '' })
+  await rig.c.saveSettings({ clientId: APP, clientSecret: SECRET })
   await rig.c.startAuth()
   const state = new URL(rig.tabs[0]).searchParams.get('state')!
   const pending = structuredClone(rig.storage.data.pending)
@@ -309,7 +298,7 @@ test('expired cancellation is rejected; unrelated and missing states preserve pe
 test('expired pending is rejected and startAuth can restart', async () => {
   const rig = makeRig()
   await rig.c.init()
-  await rig.c.saveSettings({ clientId: APP, clientSecret: '' })
+  await rig.c.saveSettings({ clientId: APP, clientSecret: SECRET })
   await rig.c.startAuth()
   const first = rig.tabs[0]
   rig.clock.advance(11 * 60 * 1000)
@@ -323,7 +312,7 @@ test('expired pending is rejected and startAuth can restart', async () => {
   assert.equal(rig.c.snapshot().connection, 'authorizing')
 })
 
-test('optional client secret is sent to exchange and refresh when provided', async () => {
+test('required client secret is sent to exchange and refresh', async () => {
   const rig = makeRig()
   await signIn(rig, 'shh-secret')
   assert.equal(rig.api.exchange[0].clientSecret, 'shh-secret')
@@ -376,7 +365,7 @@ test('expired token is refreshed (and rotated) before reconnecting after restart
 test('disconnect during in-flight exchange is immediate and stale result never restores credentials', async () => {
   const rig = makeRig()
   await rig.c.init()
-  await rig.c.saveSettings({ clientId: APP, clientSecret: '' })
+  await rig.c.saveSettings({ clientId: APP, clientSecret: SECRET })
   await rig.c.startAuth()
   let signal!: AbortSignal
   let resolveExchange!: (t: TokenSet) => void
@@ -402,7 +391,7 @@ test('disconnect during in-flight exchange is immediate and stale result never r
 test('disconnect racing the credential write cancels alarms/connect (write boundary)', async () => {
   const rig = makeRig()
   await rig.c.init()
-  await rig.c.saveSettings({ clientId: APP, clientSecret: '' })
+  await rig.c.saveSettings({ clientId: APP, clientSecret: SECRET })
   await rig.c.startAuth()
   rig.storage.gateKey = 'credentials' // hold only the credentials write
   const release = rig.storage.holdWrites()
@@ -426,7 +415,7 @@ test('disconnect racing the credential write cancels alarms/connect (write bound
 test('startAuth cancelled during its write does not open a tab', async () => {
   const rig = makeRig()
   await rig.c.init()
-  await rig.c.saveSettings({ clientId: APP, clientSecret: '' })
+  await rig.c.saveSettings({ clientId: APP, clientSecret: SECRET })
   const release = rig.storage.holdWrites()
   const starting = rig.c.handle({ ns: 'discord-rpc/v1', type: 'startAuth' })
   await tick(5)
@@ -551,13 +540,13 @@ test('storage write failures are reported, chain stays usable, disconnect cannot
   const rig = makeRig()
   await rig.c.init()
   rig.storage.failSets = true
-  const failed = await rig.c.handle({ ns: 'discord-rpc/v1', type: 'saveSettings', settings: { clientId: APP, clientSecret: '' } })
+  const failed = await rig.c.handle({ ns: 'discord-rpc/v1', type: 'saveSettings', settings: { clientId: APP, clientSecret: SECRET } })
   assert.equal(failed.ok, false)
   assert.match((failed as { error: string }).error, /save/i)
   rig.storage.failSets = false
-  const recovered = await rig.c.handle({ ns: 'discord-rpc/v1', type: 'saveSettings', settings: { clientId: APP, clientSecret: '' } })
-  // In-memory value matched, so this is a no-op success or a real save; either way the chain works.
+  const recovered = await rig.c.handle({ ns: 'discord-rpc/v1', type: 'saveSettings', settings: { clientId: APP, clientSecret: SECRET } })
   assert.equal(recovered.ok, true)
+  assert.deepEqual(rig.storage.data.settings, { clientId: APP, clientSecret: SECRET })
   await rig.c.startAuth()
   await rig.c.completeAuth(callbackFor(rig.tabs[0]))
   await tick()
@@ -582,29 +571,39 @@ test('settings change clears pending auth and credentials; no secrets/tokens in 
   const res = await rig.c.handle({ ns: 'discord-rpc/v1', type: 'completeAuth', callbackUrl: callbackFor(stateUrl) })
   assert.equal(res.ok, false)
   assert.equal(JSON.stringify(res).includes('topsecret'), false)
-  const invalid = await rig.c.handle({ ns: 'discord-rpc/v1', type: 'saveSettings', settings: { clientId: 'abc', clientSecret: '' } })
+  const invalid = await rig.c.handle({ ns: 'discord-rpc/v1', type: 'saveSettings', settings: { clientId: 'abc', clientSecret: SECRET } })
   assert.equal(invalid.ok, false)
   const unknown = await rig.c.handle({ type: 'nope' })
   assert.equal(unknown.ok, false)
 })
 
+function cacheSession() {
+  const session = new MemStorage()
+  const written = Promise.withResolvers<void>()
+  const save = session.set.bind(session)
+  session.set = async (items) => {
+    await save(items)
+    written.resolve()
+  }
+  return { session, written: written.promise }
+}
+
 test('external image URLs resolve via API with the bearer token and are cached', async () => {
-  const rig = makeRig()
+  const { session, written } = cacheSession()
+  const rig = makeRig(undefined, undefined, session)
   const socket = await signIn(rig)
   let calls = 0
   rig.api.externalImpl = async (input) => {
     calls += 1
     assert.equal(input.accessToken, 'access1')
-    assert.deepEqual(input.urls, ['https://assets.ppy.sh/a.jpg'])
-    return new Map([['https://assets.ppy.sh/a.jpg', 'mp:external/h/a.jpg']])
+    assert.deepEqual(input.urls, [LOGO])
+    return new Map([[LOGO, 'mp:external/h/a.jpg']])
   }
-  const activity = { name: 'G', type: 0 as const, details: '', state: '', largeImage: 'https://assets.ppy.sh/a.jpg', largeText: '', smallImage: '', smallText: '' }
-  await enableTracking(rig)
-  await rig.c.setActivity(activity)
-  await tick()
+  await visitYouTube(rig)
+  await written
+  rig.c.updateActiveTab(null)
+  rig.c.updateActiveTab(YOUTUBE)
   rig.clock.advance(2000)
-  await tick()
-  await rig.c.setActivity({ ...activity, state: 'again' })
   await tick()
   rig.clock.advance(2000)
   await tick()
@@ -613,17 +612,13 @@ test('external image URLs resolve via API with the bearer token and are cached',
 })
 
 test('resolved image survives disconnect and worker restart within session', async () => {
-  const session = new MemStorage()
+  const { session, written } = cacheSession()
   const rig = makeRig(undefined, undefined, session)
   await signIn(rig)
   let calls = 0
   rig.api.externalImpl = async ({ urls }) => { calls++; return new Map(urls.map((url: string) => [url, 'mp:external/h/a.jpg'])) }
-  const activity = { name: 'G', type: 0 as const, details: '', state: '', largeImage: 'https://assets.ppy.sh/a.jpg', largeText: '', smallImage: '', smallText: '' }
-  await enableTracking(rig)
-  await rig.c.setActivity(activity)
-  await tick()
-  rig.clock.advance(2000)
-  await tick()
+  await visitYouTube(rig)
+  await written
   assert.equal(calls, 1)
   await rig.c.disconnect()
   await rig.c.startAuth()
@@ -639,19 +634,173 @@ test('resolved image survives disconnect and worker restart within session', asy
   await tick()
   restarted.sockets[0].hello()
   restarted.sockets[0].ready()
-  restarted.c.updateBrowserContext(CTX)
+  restarted.c.updateActiveTab(YOUTUBE)
   await tick()
   assert.equal(calls, 1)
-  assert.equal(restarted.sockets[0].sent.filter((p) => p.op === 3).at(-1)!.d.activities[0].assets.large_image, 'mp:external/h/a.jpg')
+  const logo = () => restarted.sockets[0].sent.filter((p) => p.op === 3).at(-1)?.d.activities[0]?.assets?.large_image
+  restarted.clock.advance(2000)
+  // Cache lookup hashes the URL on a real crypto thread, not the fake clock.
+  for (let i = 0; i < 100 && !logo(); i++) await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(logo(), 'mp:external/h/a.jpg')
+  assert.equal(calls, 1, 'the restored logo did not require a Discord request')
 })
 
 test('authorize URL builder is the one used for the tab', async () => {
   const rig = makeRig()
   await rig.c.init()
-  await rig.c.saveSettings({ clientId: APP, clientSecret: '' })
+  await rig.c.saveSettings({ clientId: APP, clientSecret: SECRET })
   await rig.c.startAuth()
   const u = new URL(rig.tabs[0])
   const rebuilt = new URL(buildAuthorizeUrl({ clientId: APP, redirectUri: REDIRECT, state: u.searchParams.get('state')!, codeChallenge: u.searchParams.get('code_challenge')! }))
   assert.equal(rebuilt.href, u.href)
   assert.ok(!(new SupersededError() instanceof TransientError))
+})
+
+test('rejects a blank secret at save and does not resume a legacy secretless session', async () => {
+  const first = makeRig()
+  await signIn(first)
+  first.storage.data.settings = { clientId: APP, clientSecret: '  ' }
+  const rig = makeRig(first.storage)
+  await rig.c.init()
+  await assert.rejects(rig.c.saveSettings({ clientId: APP, clientSecret: '  ' }), /Client secret is required/)
+  await assert.rejects(rig.c.startAuth(), /client secret/)
+  assert.equal(rig.c.snapshot().hasCredentials, false)
+  assert.equal(rig.sockets.length, 0)
+  assert.equal(rig.storage.data.credentials, null)
+  assert.deepEqual(rig.tabs, [])
+})
+
+test('publishes the site before its logo resolves and ignores old logos after switching tabs', async () => {
+  const rig = makeRig()
+  const socket = await signIn(rig)
+  const pending = Promise.withResolvers<Map<string, string>>()
+  const started = Promise.withResolvers<void>()
+  rig.api.externalImpl = async ({ urls }) => {
+    if (!urls.includes(LOGO)) return new Map()
+    started.resolve()
+    return pending.promise
+  }
+  await visitYouTube(rig)
+  await started.promise
+  assert.equal(rig.c.snapshot().activityName, 'YouTube')
+  assert.equal(socket.sent.at(-1)!.d.activities[0].details, 'YouTube')
+  rig.c.updateActiveTab(null)
+  assert.equal(rig.c.snapshot().activityName, null)
+  const afterClear = socket.sent.length
+  rig.c.updateActiveTab('https://www.twitch.tv/private-channel')
+  rig.clock.advance(2000)
+  await tick()
+  pending.resolve(new Map([[LOGO, 'mp:external/youtube']]))
+  rig.clock.advance(2000)
+  await tick()
+  const packets = socket.sent.slice(afterClear).filter((p) => p.op === 3)
+  assert.equal(packets.length, 1)
+  assert.equal(packets[0].d.activities[0].details, 'Twitch')
+  assert.equal(packets[0].d.activities[0].application_id, APP)
+  assert.equal(rig.c.snapshot().activityName, 'Twitch')
+  assert.doesNotMatch(JSON.stringify(packets), /YouTube|private-channel/)
+  rig.c.updateActiveTab(null)
+  assert.deepEqual(socket.sent.at(-1)!.d.activities, [])
+  assert.equal(rig.c.snapshot().activityName, null)
+  assert.equal(rig.c.snapshot().hasCredentials, true)
+})
+
+test('rich activity appears in the preview automatically and remains on blur by default', async () => {
+  const rig = makeRig()
+  const socket = await signIn(rig)
+  await visitYouTube(rig)
+  const rich = { details: 'Test video', state: 'Test channel', startTimestamp: NOW0, endTimestamp: NOW0 + 30_000 }
+  assert.equal(rig.c.snapshot().showOnUnfocus, true)
+  rig.c.updateRichActivity(rich)
+  rig.clock.advance(2_000)
+  await tick()
+  const packet = socket.sent.filter((p) => p.op === 3).at(-1)!.d.activities[0]
+  assert.equal(packet.application_id, APP)
+  assert.equal(packet.name, 'YouTube')
+  assert.equal(packet.type, 3)
+  assert.equal(packet.details, rich.details)
+  assert.equal(packet.state, rich.state)
+  assert.deepEqual(packet.timestamps, { start: rich.startTimestamp, end: rich.endTimestamp })
+  const snapshot = rig.c.snapshot()
+  assert.equal(snapshot.activityTitle, rich.details)
+  assert.equal(snapshot.activityState, rich.state)
+  assert.equal(snapshot.activityType, 3)
+  assert.equal(snapshot.activityStart, rich.startTimestamp)
+  assert.equal(snapshot.activityEnd, rich.endTimestamp)
+  assert.doesNotMatch(JSON.stringify(rig.storage.data), /Test video|Test channel/)
+
+  const sent = socket.sent.length
+  rig.c.updateRichActivity({ ...rich, endTimestamp: rich.endTimestamp + 1_000 })
+  assert.equal(socket.sent.length, sent, 'minor timestamp drift is ignored')
+  rig.c.setFocused(false)
+  assert.equal(socket.sent.length, sent)
+  assert.equal(rig.c.snapshot().activityTitle, rich.details)
+})
+
+test('unfocus preference is persistent, hides immediately, and restores on refocus', async () => {
+  const rig = makeRig()
+  const socket = await signIn(rig)
+  await visitYouTube(rig)
+  rig.c.setFocused(false)
+  const response = await rig.c.handle({ ns: 'discord-rpc/v1', type: 'setShowOnUnfocus', enabled: false })
+  assert.ok(response.ok)
+  assert.equal(response.snapshot.showOnUnfocus, false)
+  assert.deepEqual(socket.sent.at(-1)!.d.activities, [])
+  assert.equal(rig.storage.data.showOnUnfocus, false)
+  rig.c.setFocused(true)
+  rig.clock.advance(2000)
+  assert.equal(rig.c.snapshot().activityName, 'YouTube')
+  rig.c.setFocused(false)
+  assert.equal(rig.c.snapshot().activityName, null)
+  const restarted = makeRig(rig.storage)
+  await restarted.c.init()
+  assert.equal(restarted.c.snapshot().showOnUnfocus, false)
+  await rig.c.setShowOnUnfocus(true)
+  rig.clock.advance(2000)
+  assert.equal(rig.c.snapshot().activityName, 'YouTube')
+  await rig.c.disconnect()
+  assert.equal(rig.c.connected, false)
+  assert.equal(rig.c.snapshot().activityName, null)
+})
+
+test('removed preferences no longer disable automatic activity and failed changes do not alter the switch', async () => {
+  const rig = makeRig()
+  Object.assign(rig.storage.data, { trackingEnabled: false, richPresenceEnabled: false, websiteActivitiesEnabled: false })
+  await signIn(rig)
+  rig.c.updateActiveTab('https://github.com/explore')
+  rig.c.updateRichActivity({ type: 0, details: 'Browsing repositories', state: '' })
+  rig.clock.advance(2000)
+  assert.equal(rig.c.snapshot().activityTitle, 'Browsing repositories')
+  rig.storage.failSets = true
+  await assert.rejects(rig.c.setShowOnUnfocus(false), /extension storage/)
+  assert.equal(rig.c.snapshot().showOnUnfocus, true)
+  for (const type of ['toggleTracking','setWebsiteActivities','setRichPresence']) {
+    assert.equal((await rig.c.handle({ ns: 'discord-rpc/v1', type, enabled: false })).ok, false)
+  }
+})
+
+test('YouTube thumbnail takes precedence over the logo and the buttons survive enrichment', async () => {
+  const rig = makeRig()
+  const socket = await signIn(rig)
+  await visitYouTube(rig)
+  const thumbnail = 'https://i.ytimg.com/vi/abc12345_XY/hqdefault.jpg'
+  const url = 'https://www.youtube.com/watch?v=abc12345_XY'
+  const resolved = Promise.withResolvers<void>()
+  rig.api.externalImpl = async ({ urls }) => {
+    if (urls[0] !== thumbnail) return new Map()
+    resolved.resolve()
+    return new Map([[thumbnail, 'mp:external/video.jpg']])
+  }
+  rig.c.updateRichActivity({ details: 'A video', state: 'Channel', thumbnail, buttons: [{ label: 'Watch Video', url }] })
+  rig.clock.advance(2000)
+  await resolved.promise
+  await tick()
+  rig.clock.advance(2000)
+  const activity = socket.sent.at(-1)!.d.activities[0]
+  assert.equal(activity.assets.large_image, 'mp:external/video.jpg')
+  assert.deepEqual(activity.buttons, ['Watch Video'])
+  assert.deepEqual(activity.metadata.button_urls, [url])
+  assert.equal(rig.c.snapshot().activityImage, thumbnail)
+  assert.deepEqual(rig.c.snapshot().activityButtons, [{ label: 'Watch Video', url }])
+  assert.doesNotMatch(JSON.stringify(rig.storage.data), /abc12345_XY/)
 })

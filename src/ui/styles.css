@@ -1,106 +1,87 @@
-/* Shared base: adaptive tokens, system typography, thin scrollbars.
-   No universal margin/padding reset; Chakra preflight owns element defaults. */
 :root {
-  --app-bg: #ffffff;
-  --app-text: #09090b;
-  --app-scroll-thumb: rgba(128, 128, 128, 0.4);
-  --app-scroll-thumb-hover: rgba(128, 128, 128, 0.65);
+  --app-bg: #fcfcfd;
+  --app-text: #151824;
+  --app-panel: #fff;
+  --app-rule: #dfe3ed;
+  --app-kicker: #3e51a8;
+  --app-halo: #e9edfc;
+  --presence-font: system-ui, -apple-system, 'Segoe UI', sans-serif;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --app-bg: #1a1a1a;
-    --app-text: #f4f4f5;
-  }
-}
-
-.dark {
-  --app-bg: #1a1a1a;
-  --app-text: #f4f4f5;
-}
-
-.light {
-  --app-bg: #ffffff;
-  --app-text: #09090b;
-}
-
-/* The document is the single vertical scroller. No overflow rules on
-   html/body, so the sticky header keeps scrolling with the page. */
-html {
-  scrollbar-width: thin;
-  scrollbar-color: var(--app-scroll-thumb) transparent;
+:root.dark {
+  --app-bg: #16171c;
+  --app-text: #f4f4f8;
+  --app-panel: #1e2027;
+  --app-rule: #373b49;
+  --app-kicker: #b0bafe;
+  --app-halo: #252a49;
 }
 
 body {
   margin: 0;
-  min-height: 100vh;
-  min-width: 280px;
-  background-color: var(--app-bg);
+  background: var(--app-bg);
   color: var(--app-text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  font-size: 14px;
-  line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
 }
 
-#root {
-  min-height: 100vh;
+.presence-page {
+  min-height: 100dvh;
+  padding: clamp(1rem, 4vw, 3rem);
+  background: radial-gradient(ellipse 560px 270px at 50% 0, var(--app-halo), transparent), var(--app-bg);
 }
 
-/* Inner scroll areas (log list, select menu) use the same thin style. */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--app-scroll-thumb) transparent;
+.presence-shell {
+  width: 100%;
+  max-width: 30rem;
+  margin-inline: auto;
 }
 
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+.presence-card {
+  min-width: 0;
+  padding: clamp(1rem, 4vw, 1.75rem);
+  border: 1px solid var(--app-rule);
+  border-radius: 1rem;
+  background: var(--app-panel);
 }
 
-::-webkit-scrollbar-track {
-  background: transparent;
+.presence-kicker {
+  color: var(--app-kicker);
+  font: 650 0.72rem/1.4 var(--presence-font);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
 }
 
-::-webkit-scrollbar-thumb {
-  background: var(--app-scroll-thumb);
-  border-radius: 9999px;
-  border: 2px solid transparent;
-  background-clip: padding-box;
+.presence-title {
+  font-family: var(--presence-font);
+  font-weight: 700;
+  letter-spacing: -0.025em;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: var(--app-scroll-thumb-hover);
-  background-clip: padding-box;
-}
-
-.ui-label {
-  display: block;
-  font-size: 13px;
-  font-weight: 600;
-  color: inherit;
-  margin-bottom: 5px;
-}
-
-.ui-label-row {
-  display: flex;
-  justify-content: space-between;
+.presence-page--callback {
+  display: grid;
   align-items: center;
-  margin-bottom: 5px;
 }
 
-.ui-label-hint {
-  font-size: 11px;
-  font-weight: 400;
-  opacity: 0.7;
+body.presence-popup {
+  width: 450px;
 }
 
-@keyframes spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+.presence-popup .presence-page {
+  box-sizing: border-box;
+  min-height: 0;
+  max-height: 600px;
+  overflow-y: auto;
+  padding: 1rem;
 }
 
-.animate-spin {
-  animation: spin 1s linear infinite;
+.presence-popup .presence-shell {
+  gap: 0.875rem;
+}
+
+.presence-popup .presence-card {
+  gap: 0.75rem;
+  padding: 0.875rem;
+}
+
+.presence-popup .presence-card > form {
+  gap: 0.75rem;
 }

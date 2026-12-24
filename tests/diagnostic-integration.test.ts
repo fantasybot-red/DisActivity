@@ -7,7 +7,7 @@ import { DiagnosticLogger } from '../src/lib/diagnostics.ts'
 import type { DiagnosticAreaLike } from '../src/lib/diagnostics.ts'
 import { TransientError } from '../src/lib/errors.ts'
 import type { Clock, SocketHandlers } from '../src/lib/gateway.ts'
-import { DEFAULT_TRACKING } from '../src/shared/types.ts'
+import { matchWebsite } from '../src/lib/premid.ts'
 
 const ID = 'e'.repeat(32)
 const REDIRECT = `chrome-extension://${ID}/callback.html`
@@ -100,21 +100,7 @@ const tokens: TokenSet = {
   scope: 'openid sdk.social_layer_presence',
 }
 
-const CTX = {
-  focused: true,
-  trackable: true,
-  tabTitle: `Title ${CANARY}`,
-  tabUrl: `https://example.com/${CANARY}`,
-  tabOrigin: 'https://example.com',
-  tabHostname: 'example.com',
-  tabFavicon: '',
-  tabCount: 3,
-  windowCount: 2,
-  windowTabCount: 3,
-  browserStartedAt: NOW0 - 5000,
-  tabOpenedAt: NOW0 - 3000,
-  tabActiveAt: NOW0 - 1000,
-}
+const ACTIVE_URL = `https://www.youtube.com/watch?v=${CANARY}`
 
 async function rig() {
   const storage = new MemStorage()
@@ -131,6 +117,7 @@ async function rig() {
     getUser: async () => ({ id: '42', username: 'me', avatar: null }),
     resolveExternalAssets: () => state.external(),
   }
+  const assetEvent = Promise.withResolvers<void>()
   const c = new Controller({
     storage,
     api,
@@ -144,14 +131,17 @@ async function rig() {
     alarms: { create: () => {}, clear: () => {} },
     openTab: async (url) => void tabs.push(url),
     redirectUri: REDIRECT,
-    diagnostic: (event, details) => logger.record(event, details),
+    diagnostic: (event, details) => {
+      logger.record(event, details)
+      if (event === 'assets_resolved' || event === 'assets_failed') assetEvent.resolve()
+    },
   })
-  return { c, logger, clock, sockets, tabs, state }
+  return { c, logger, clock, sockets, tabs, state, assetEvent: assetEvent.promise }
 }
 
 async function signIn(r: Awaited<ReturnType<typeof rig>>) {
   await r.c.init()
-  await r.c.saveSettings({ clientId: APP, clientSecret: '' })
+  await r.c.saveSettings({ clientId: APP, clientSecret: CANARY })
   await r.c.startAuth()
   const state = new URL(r.tabs[0]!).searchParams.get('state')
   await r.c.completeAuth(`${REDIRECT}?code=${CANARY}&state=${state}`)
@@ -162,32 +152,19 @@ async function signIn(r: Awaited<ReturnType<typeof rig>>) {
   return socket
 }
 
-const ACTIVITY = {
-  name: 'Game',
-  type: 0 as const,
-  details: '{title}',
-  state: '{url}',
-  largeImage: 'key',
-  largeText: '',
-  smallImage: '',
-  smallText: '',
-}
-
 test('lifecycle, context, hidden and presence events are logged with safe values only', async () => {
   const r = await rig()
   const socket = await signIn(r)
-  await r.c.setActivity(ACTIVITY)
-  await r.c.saveTrackingSettings({ ...DEFAULT_TRACKING, enabled: true, allowUrlSharing: true })
-  r.c.updateBrowserContext({ ...CTX })
+  r.c.updateActiveTab(ACTIVE_URL)
   await tick()
   r.clock.advance(2000)
   await tick()
   assert.equal(socket.sent.filter((p) => p.op === 3).length >= 1, true)
 
-  // Identical context: deduped. Unfocused: hidden (reason unfocused) once.
-  r.c.updateBrowserContext({ ...CTX })
-  r.c.updateBrowserContext({ ...CTX, focused: false })
-  r.c.updateBrowserContext({ ...CTX, focused: false, tabTitle: 'other' })
+  // Identical context: deduped. Unfocused: hidden (no context) once.
+  r.c.updateActiveTab(ACTIVE_URL)
+  r.c.updateActiveTab(null)
+  r.c.updateActiveTab(null)
   await tick()
 
   const d = await r.logger.get()
@@ -198,7 +175,6 @@ test('lifecycle, context, hidden and presence events are logged with safe values
     'auth_completed',
     'gateway_connecting',
     'gateway_ready',
-    'tracking_toggled',
     'context_updated',
     'presence_sent',
     'presence_hidden',
@@ -207,15 +183,12 @@ test('lifecycle, context, hidden and presence events are logged with safe values
   }
   const ctxEntries = d.entries.filter((e) => e.event === 'context_updated')
   assert.equal(ctxEntries.length, 2, 'unchanged contexts are deduped')
-  assert.deepEqual(ctxEntries[0]!.details, { focused: true, trackable: true, tabCount: 3, windowCount: 2 })
-  // Hidden reasons are deduped: consecutive identical reasons log once.
-  const hidden = d.entries.filter((e) => e.event === 'presence_hidden')
-  const reasons = hidden.map((e) => e.details?.reason)
-  assert.equal(reasons.at(-1), 'unfocused')
-  assert.equal(reasons.filter((x) => x === 'unfocused').length, 1)
-  assert.equal(reasons.every((x, i) => i === 0 || x !== reasons[i - 1]), true)
-  const sent = d.entries.find((e) => e.event === 'presence_sent')!
-  assert.deepEqual(sent.details, { imagesCount: 1, buttonsCount: 0 })
+  assert.deepEqual(ctxEntries[0]!.details, { trackable: true })
+  // After it was published, the active site is withdrawn exactly once.
+  const sentIndex = events.indexOf('presence_sent')
+  const hidden = d.entries.slice(sentIndex + 1).filter((e) => e.event === 'presence_hidden')
+  assert.deepEqual(hidden.map((e) => e.details?.reason), ['no_context'])
+  assert.deepEqual(d.entries[sentIndex].details, { imagesCount: 0 })
 
   const dump = JSON.stringify(d)
   for (const secret of [CANARY, 'example.com', 'Title', 'access', 'refresh', APP, 'sess1']) {
@@ -226,10 +199,8 @@ test('lifecycle, context, hidden and presence events are logged with safe values
 test('presence_sent is not logged and shown stays false when the send fails', async () => {
   const r = await rig()
   const socket = await signIn(r)
-  await r.c.setActivity(ACTIVITY)
-  await r.c.saveTrackingSettings({ ...DEFAULT_TRACKING, enabled: true })
   socket.failSend = true
-  r.c.updateBrowserContext({ ...CTX })
+  r.c.updateActiveTab(ACTIVE_URL)
   await tick()
   r.clock.advance(2000)
   await tick()
@@ -245,11 +216,10 @@ test('presence_sent is not logged and shown stays false when the send fails', as
 test('external assets: resolving/resolved logged with counts and kind, never URLs', async () => {
   const r = await rig()
   const socket = await signIn(r)
-  const url = `https://img.example.com/${CANARY}.png`
+  const url = matchWebsite(ACTIVE_URL)!.logo
   r.state.external = async () => new Map([[new URL(url).toString(), `mp:external/hash/https/img.example.com/${CANARY}.png`]])
-  await r.c.setActivity({ ...ACTIVITY, largeImage: url })
-  await r.c.saveTrackingSettings({ ...DEFAULT_TRACKING, enabled: true })
-  r.c.updateBrowserContext({ ...CTX })
+  r.c.updateActiveTab(ACTIVE_URL)
+  await r.assetEvent
   await tick()
   r.clock.advance(2000)
   await tick()
@@ -267,9 +237,8 @@ test('asset failure logs a fixed error kind and no raw error text', async () => 
   r.state.external = async () => {
     throw new TransientError(`boom ${CANARY}`)
   }
-  await r.c.setActivity({ ...ACTIVITY, largeImage: `https://img.example.com/${CANARY}.png` })
-  await r.c.saveTrackingSettings({ ...DEFAULT_TRACKING, enabled: true })
-  r.c.updateBrowserContext({ ...CTX })
+  r.c.updateActiveTab(ACTIVE_URL)
+  await r.assetEvent
   await tick()
   r.clock.advance(2000)
   await tick()
@@ -297,6 +266,6 @@ test('a throwing diagnostic hook never breaks the controller', async () => {
     },
   })
   await c.init()
-  const snap = await c.saveSettings({ clientId: APP, clientSecret: '' })
+  const snap = await c.saveSettings({ clientId: APP, clientSecret: CANARY })
   assert.equal(snap.settings.clientId, APP)
 })

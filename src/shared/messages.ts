@@ -1,7 +1,8 @@
-import type { Activity, Diagnostics, Settings, Snapshot, TrackingSettings } from './types.ts'
+import type { Diagnostics, Settings, Snapshot } from './types.ts'
 
 /** Namespace tag so unrelated runtime messages are ignored by the worker. */
 export const MESSAGE_NAMESPACE = 'discord-rpc/v1' as const
+export const ACTIVITY_CHANGED = { ns: MESSAGE_NAMESPACE, type: 'activityChanged' } as const
 
 /** Commands answered with a Snapshot by the controller. */
 export type SnapshotCommand =
@@ -9,11 +10,8 @@ export type SnapshotCommand =
   | { ns: typeof MESSAGE_NAMESPACE; type: 'saveSettings'; settings: Settings }
   | { ns: typeof MESSAGE_NAMESPACE; type: 'startAuth' }
   | { ns: typeof MESSAGE_NAMESPACE; type: 'disconnect' }
-  | { ns: typeof MESSAGE_NAMESPACE; type: 'setActivity'; activity: Activity }
-  | { ns: typeof MESSAGE_NAMESPACE; type: 'clearActivity' }
   | { ns: typeof MESSAGE_NAMESPACE; type: 'completeAuth'; callbackUrl: string }
-  | { ns: typeof MESSAGE_NAMESPACE; type: 'saveTrackingSettings'; tracking: TrackingSettings }
-  | { ns: typeof MESSAGE_NAMESPACE; type: 'toggleTracking' }
+  | { ns: typeof MESSAGE_NAMESPACE; type: 'setShowOnUnfocus'; enabled: boolean }
 
 export type DiagnosticCommand =
   | { ns: typeof MESSAGE_NAMESPACE; type: 'getDiagnostics' }
@@ -48,19 +46,14 @@ export function isCommand(value: unknown): value is Command {
     case 'getSnapshot':
     case 'startAuth':
     case 'disconnect':
-    case 'clearActivity':
-    case 'toggleTracking':
     case 'getDiagnostics':
     case 'clearDiagnostics':
       return true
     case 'setDebugLogging':
+    case 'setShowOnUnfocus':
       return typeof v.enabled === 'boolean'
-    case 'saveTrackingSettings':
-      return typeof v.tracking === 'object' && v.tracking !== null
     case 'saveSettings':
       return typeof v.settings === 'object' && v.settings !== null
-    case 'setActivity':
-      return typeof v.activity === 'object' && v.activity !== null
     case 'completeAuth':
       return typeof v.callbackUrl === 'string'
     default:

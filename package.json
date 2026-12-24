@@ -1,15 +1,19 @@
 {
-  "name": "discord_oauth2_rpc",
+  "name": "disactivity",
   "type": "module",
-  "version": "1.0.0",
+  "version": "0.0.1",
   "private": true,
   "license": "MIT",
   "author": "The DT",
-  "description": "POC of https://github.com/aiko-chan-ai/Discord-OAuth2-RPC on chrome extension",
+  "description": "Share your active Chrome tab, media playback and supported website activities on Discord.",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "build": "npm run bundle:premid && tsc -b && vite build",
+    "bundle:premid": "node scripts/build-premid.mjs",
+    "preview": "vite preview",
+    "test": "node --test tests/*.test.ts",
+    "update:premid": "node scripts/update-premid.mjs",
+    "compile:premid": "node scripts/compile-activities.mjs"
   },
   "dependencies": {
     "@chakra-ui/react": "^3.38.0",
@@ -24,6 +28,10 @@
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.1",
+    "compare-versions": "^6.1.1",
+    "esbuild": "^0.28.2",
+    "franc-min": "^6.2.0",
+    "p-limit": "^7.3.3",
     "typescript": "~5.9.3",
     "vite": "^8.0.0",
     "vite-plugin-zip-pack": "^1.2.4"

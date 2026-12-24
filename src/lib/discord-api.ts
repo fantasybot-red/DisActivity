@@ -45,8 +45,8 @@ export function parseTokenResponse(data: unknown, now: number, previousRefresh: 
   }
 }
 
-const PUBLIC_CLIENT_HINT =
-  'Discord rejected the application. Make sure the application ID is correct, the app is a Public Client and the Social SDK is enabled.'
+const APPLICATION_HINT =
+  'Discord rejected the application. Make sure the application ID and client secret are correct, and Social SDK access is enabled.'
 
 /** Maps token endpoint failures to errors with user-safe messages. */
 export function mapTokenError(error: unknown, kind: 'exchange' | 'refresh'): Error {
@@ -61,7 +61,7 @@ export function mapTokenError(error: unknown, kind: 'exchange' | 'refresh'): Err
   }
   if (error.kind === 'http') {
     if (error.code === 'invalid_client' || error.code === 'unauthorized_client') {
-      return kind === 'exchange' ? new UserError(PUBLIC_CLIENT_HINT) : new FatalError(PUBLIC_CLIENT_HINT, false)
+      return kind === 'exchange' ? new UserError(APPLICATION_HINT) : new FatalError(APPLICATION_HINT, false)
     }
     const status = error.status ?? 0
     if (status === 429 || status >= 500) return new TransientError(`Discord is unavailable (HTTP ${status}).`)
@@ -95,8 +95,7 @@ export interface DiscordApiOptions {
 export interface DiscordApi {
   exchangeCode(input: {
     clientId: string
-    /** Optional. Public clients (the documented mode) send none. */
-    clientSecret?: string
+    clientSecret: string
     code: string
     verifier: string
     redirectUri: string
@@ -104,7 +103,7 @@ export interface DiscordApi {
   }): Promise<TokenSet>
   refresh(input: {
     clientId: string
-    clientSecret?: string
+    clientSecret: string
     refreshToken: string
     accessToken: string | null
     signal: AbortSignal
@@ -134,7 +133,7 @@ export function createDiscordApi(options: DiscordApiOptions): DiscordApi {
             code,
             code_verifier: verifier,
             redirect_uri: redirectUri,
-            ...(clientSecret ? { client_secret: clientSecret } : {}),
+            client_secret: clientSecret,
           },
           signal,
         })
@@ -152,7 +151,7 @@ export function createDiscordApi(options: DiscordApiOptions): DiscordApi {
             client_id: clientId,
             grant_type: 'refresh_token',
             refresh_token: refreshToken,
-            ...(clientSecret ? { client_secret: clientSecret } : {}),
+            client_secret: clientSecret,
           },
           // The reference implementation sends the previous token on refresh.
           token: accessToken ? bearer(accessToken) : undefined,

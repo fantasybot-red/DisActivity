@@ -13,7 +13,7 @@
  * request therefore can never restore credentials after a disconnect, and
  * disconnect never waits for the network.
  */
-import { buildClearPresence, buildPresence, externalUrls, normalizeActivity } from '../lib/activity.ts'
+import { buildClearPresence, buildPresence } from '../lib/activity.ts'
 import {
   ALARM_RECOVER,
   ALARM_REFRESH,
@@ -39,18 +39,15 @@ import {
   parseCallback,
 } from '../lib/pkce.ts'
 import type { PendingAuth } from '../lib/pkce.ts'
-import { activityTimestamps, renderActivityTemplate } from '../lib/templates.ts'
+import { matchWebsite } from '../lib/premid.ts'
 import { AssetCache } from './asset-cache.ts'
-import { validateTracking } from './storage.ts'
 import { isCommand, isDiagnosticCommand } from '../shared/messages.ts'
 import type { CommandResponse, SnapshotCommand } from '../shared/messages.ts'
 import type {
-  Activity,
-  BrowserContext,
   ConnectionState,
   Settings,
+  RichActivity,
   Snapshot,
-  TrackingSettings,
 } from '../shared/types.ts'
 import { loadStored } from './storage.ts'
 import type { Credentials, StorageLike, Stored } from './storage.ts'
@@ -77,9 +74,13 @@ export interface ControllerDeps {
 
 const STABLE_SESSION_MS = 60_000
 const MAX_SECRET_LENGTH = 256
+
+function hasApplication(settings: Settings): boolean {
+  const secret = settings.clientSecret.trim()
+  return isSnowflake(settings.clientId) && secret.length > 0 && secret.length <= MAX_SECRET_LENGTH
+}
 /** Discord limits presence updates; tab-driven updates are coalesced to this. */
 export const PRESENCE_MIN_INTERVAL_MS = 1_500
-const NO_ACTIVITY_ERROR = 'Add an activity in the side panel to show it on Discord.'
 
 export class Controller {
   private readonly d: ControllerDeps
@@ -97,18 +98,15 @@ export class Controller {
   private refreshFailures = 0
   private writeChain: Promise<void> = Promise.resolve()
   private presenceSeq = 0
+  private focused = true
   private readonly assetCache: AssetCache
-  /** Live tab context: memory only, never persisted. */
-  private browser: BrowserContext | null = null
-  private trackingError: string | null = null
+  private website: ReturnType<typeof matchWebsite> = null
   private lastSendAt = 0
-  private lastSentKey: string | null = null
-  private shown = false
-  private presenceCreatedAt = 0
-  private uiTimer: unknown = null
+  private publishedWebsite: typeof this.website = null
+  private richActivity: RichActivity | null = null
+  private publishedRich: RichActivity | null = null
   private applyTimer: unknown = null
   private readonly listeners = new Set<() => void>()
-  private lastContextKey: string | null = null
   private lastHidden: string | null = null
 
   constructor(deps: ControllerDeps) {
@@ -133,7 +131,12 @@ export class Controller {
     this.log('init')
     const s = this.s
     const patch: Partial<Stored> = {}
-
+    if (!hasApplication(s.settings) && (s.pending || s.credentials || s.desired || s.status.connection !== 'disconnected')) {
+      Object.assign(patch, this.resetPatch(), { status: { connection: 'disconnected', error: null } })
+      this.stopAlarms()
+      await this.commitSafe(patch)
+      return
+    }
     if (s.pending && this.d.clock.now() > s.pending.expiresAt) {
       patch.pending = null
       s.pending = null
@@ -213,16 +216,10 @@ export class Controller {
         return this.startAuth()
       case 'disconnect':
         return this.disconnect()
-      case 'setActivity':
-        return this.setActivity(command.activity)
-      case 'clearActivity':
-        return this.clearActivity()
       case 'completeAuth':
         return this.completeAuth(command.callbackUrl)
-      case 'saveTrackingSettings':
-        return this.saveTrackingSettings(command.tracking)
-      case 'toggleTracking':
-        return this.toggleTracking()
+      case 'setShowOnUnfocus':
+        return this.setShowOnUnfocus(command.enabled)
     }
   }
 
@@ -244,20 +241,19 @@ export class Controller {
 
   /** Whether a presence is currently published (for the toolbar badge). */
   get presenceShown(): boolean {
-    return this.shown
+    return this.publishedWebsite !== null
   }
 
-  get trackingEnabled(): boolean {
-    return this.loaded && this.s.tracking.enabled
+  get activityName(): string | null {
+    return this.publishedWebsite?.name ?? null
   }
 
-  get isLoaded(): boolean {
-    return this.loaded
+  get connected(): boolean {
+    return this.gw?.isReady === true
   }
 
-  /** No usable application ID saved yet (toolbar click should open settings). */
-  get needsSetup(): boolean {
-    return this.loaded && !isSnowflake(this.s.settings.clientId)
+  get publishedActivity(): RichActivity | null {
+    return this.publishedRich
   }
 
   // ---- snapshot -----------------------------------------------------------
@@ -265,27 +261,26 @@ export class Controller {
   snapshot(): Snapshot {
     this.expirePending()
     const s = this.s
-    const browser = this.browser
-      ? { ...this.browser, tabUrl: s.tracking.allowUrlSharing ? this.browser.tabUrl : '' }
-      : null
     return {
-      tracking: { ...s.tracking },
-      browser,
-      trackingError: this.trackingError ?? (s.tracking.enabled && !s.activity.name ? NO_ACTIVITY_ERROR : null),
-      settings: { ...s.settings },
-      activity: { ...s.activity },
+      showOnUnfocus: s.showOnUnfocus,
+      activityName: this.activityName,
+      activityTitle: this.publishedRich?.details ?? null,
+      activityState: this.publishedRich?.state || null,
+      activityType: this.publishedWebsite ? (this.publishedRich ? this.publishedRich.type ?? 3 : 0) : null,
+      activityImage: this.publishedRich?.thumbnail ?? (this.publishedWebsite?.logo || null),
+      activitySampledAt: this.publishedRich?.sampledAt ?? null,
+      activityPlaybackRate: this.publishedRich?.playbackRate ?? 1,
+      activityStart: this.publishedRich?.startTimestamp ?? null,
+      activityEnd: this.publishedRich?.endTimestamp ?? null,
+      activityButtons: this.publishedRich?.buttons?.map((button) => ({ ...button })) ?? [],
+      settings: { clientId: s.settings.clientId },
+      hasClientSecret: Boolean(s.settings.clientSecret.trim()),
       connection: s.status.connection,
       error: s.status.error,
       user: s.user ? { ...s.user } : null,
       hasCredentials: s.credentials !== null,
-      activityEnabled: s.activityEnabled,
       redirectUri: this.d.redirectUri,
     }
-  }
-
-  /** Test/diagnostic access; never exposed to UI. */
-  peek(): Readonly<Stored> {
-    return this.s
   }
 
   // ---- commands -----------------------------------------------------------
@@ -293,29 +288,24 @@ export class Controller {
   async saveSettings(input: Settings): Promise<Snapshot> {
     const clientId = typeof input?.clientId === 'string' ? input.clientId.trim() : ''
     const clientSecret = typeof input?.clientSecret === 'string' ? input.clientSecret.trim() : ''
-    if (clientId && !isSnowflake(clientId)) throw new UserError('Application ID must be 17-20 digits.')
+    if (!isSnowflake(clientId)) throw new UserError('Application ID must be 17-20 digits.')
+    if (!clientSecret) throw new UserError('Client secret is required.')
     if (clientSecret.length > MAX_SECRET_LENGTH) throw new UserError('Client secret is too long.')
 
-    const prev = this.s.settings
-    if (prev.clientId === clientId && prev.clientSecret === clientSecret) return this.snapshot()
-
-    const patch: Partial<Stored> = { settings: { clientId, clientSecret } }
-    if (prev.clientId !== clientId) {
-      // Credentials belong to one application: a new ID is a full reset.
-      this.invalidate()
-      this.stopAlarms()
-      Object.assign(patch, this.resetPatch())
-    } else if (this.s.pending) {
-      patch.pending = null
-      patch.status = { connection: 'disconnected', error: null }
-    }
-    await this.commit(patch)
+    this.invalidate()
+    this.stopAlarms()
+    await this.commit({
+      ...this.resetPatch(),
+      settings: { clientId, clientSecret },
+      status: { connection: 'disconnected', error: null },
+    })
+    this.notify()
     return this.snapshot()
   }
 
   async startAuth(): Promise<Snapshot> {
     const clientId = this.s.settings.clientId
-    if (!isSnowflake(clientId)) throw new UserError('Enter a valid application ID before authorizing.')
+    if (!hasApplication(this.s.settings)) throw new UserError('Set your application ID and client secret before authorizing.')
 
     // A new authorization replaces any pending/expired one and stops any live
     // session so stale work cannot complete into the new flow.
@@ -393,7 +383,7 @@ export class Controller {
     }
 
     if (result.kind === 'error') {
-      const message = `Discord authorization failed: ${result.error}${result.description ? ` (${result.description})` : ''}`
+      const message = result.error === 'access_denied' ? 'Discord authorization failed: access_denied' : 'Discord authorization failed.'
       this.log('auth_failed', { reason: 'denied' })
       await this.commitSafe({ pending: null, status: { connection: 'error', error: 'Discord authorization failed.' } })
       throw new UserError(message)
@@ -409,7 +399,7 @@ export class Controller {
     try {
       tokens = await this.d.api.exchangeCode({
         clientId: pending.clientId,
-        clientSecret: this.s.settings.clientSecret || undefined,
+        clientSecret: this.s.settings.clientSecret,
         code: result.code,
         verifier: pending.verifier,
         redirectUri: pending.redirectUri,
@@ -466,64 +456,37 @@ export class Controller {
     return this.snapshot()
   }
 
-  /** Saves the raw template; it is rendered only when presence is sent. */
-  async setActivity(input: Activity): Promise<Snapshot> {
-    const activity = normalizeActivity(input)
-    await this.commit({ activity, activityEnabled: true })
-    void this.applyPresence()
+  async setShowOnUnfocus(enabled: boolean): Promise<Snapshot> {
+    await this.persist({ showOnUnfocus: enabled })
+    this.s.showOnUnfocus = enabled
+    if (!this.focused) void this.applyPresence()
     return this.snapshot()
   }
 
-  async clearActivity(): Promise<Snapshot> {
-    await this.commit({ activityEnabled: false })
+  setFocused(focused: boolean): void {
+    if (this.focused === focused) return
+    this.focused = focused
+    if (this.loaded && !this.s.showOnUnfocus) void this.applyPresence()
+  }
+
+  updateRichActivity(activity: RichActivity | null): void {
+    const next = this.connected && this.website ? activity : null
+    const prev = this.richActivity
+    if (next === prev || (next && prev && next.details === prev.details && next.state === prev.state && next.type === prev.type &&
+      next.playbackRate === prev.playbackRate && next.thumbnail === prev.thumbnail && JSON.stringify(next.buttons) === JSON.stringify(prev.buttons) &&
+      ((next.endTimestamp === undefined && prev.endTimestamp === undefined) ||
+        (next.endTimestamp !== undefined && prev.endTimestamp !== undefined && Math.abs(next.endTimestamp - prev.endTimestamp) < 1250 &&
+          Math.abs((next.startTimestamp ?? 0) - (prev.startTimestamp ?? 0)) < 1250)))) return
+    this.richActivity = next
     void this.applyPresence()
-    return this.snapshot()
   }
 
-  /** Updates tracking preferences only; OAuth settings and tokens are untouched. */
-  async saveTrackingSettings(input: unknown): Promise<Snapshot> {
-    const result = validateTracking(input)
-    if (!result.ok) throw new UserError(result.error)
-    return this.applyTracking(result.tracking)
-  }
-
-  /** Toolbar-icon toggle: presence ON/OFF without touching the OAuth connection. */
-  async toggleTracking(): Promise<Snapshot> {
-    return this.applyTracking({ ...this.s.tracking, enabled: !this.s.tracking.enabled })
-  }
-
-  private async applyTracking(tracking: TrackingSettings): Promise<Snapshot> {
-    const patch: Partial<Stored> = { tracking }
-    if (tracking.enabled !== this.s.tracking.enabled) this.log('tracking_toggled', { enabled: tracking.enabled })
-    // Turning tracking on shows the saved activity without a second step.
-    if (tracking.enabled && !this.s.tracking.enabled && this.s.activity.name) patch.activityEnabled = true
-    try {
-      await this.commit(patch)
-    } finally {
-      // In-memory state changed even if persisting failed; keep tracker/badge in sync.
-      this.notify()
-    }
-    void this.applyPresence()
-    return this.snapshot()
-  }
-
-  /**
-   * Receives the latest browser context from the tracker (memory only). A
-   * `null`, unfocused or untrackable context hides the presence immediately.
-   */
-  updateBrowserContext(context: BrowserContext | null): void {
-    this.browser = context ? { ...context } : null
-    const key = context ? [context.focused, context.trackable, context.tabCount, context.windowCount].join() : 'none'
-    if (key !== this.lastContextKey) {
-      this.lastContextKey = key
-      this.log(
-        'context_updated',
-        context
-          ? { focused: context.focused, trackable: context.trackable, tabCount: context.tabCount, windowCount: context.windowCount }
-          : undefined,
-      )
-    }
-    this.touchUi()
+  updateActiveTab(url: string | null): void {
+    const website = url ? matchWebsite(url) : null
+    if (website === this.website) return
+    this.website = website
+    this.richActivity = null
+    this.log('context_updated', { trackable: website !== null })
     void this.applyPresence()
   }
 
@@ -577,8 +540,8 @@ export class Controller {
     this.triedRefreshAfter4004 = false
     this.log('gateway_ready')
     // A new session starts with nothing shown; context is applied after READY.
-    this.shown = false
-    this.lastSentKey = null
+    this.publishedWebsite = null
+    this.publishedRich = null
     this.lastSendAt = 0
     const patch: Partial<Stored> = { status: { connection: 'connected', error: null } }
     if (info.user) patch.user = info.user
@@ -592,8 +555,8 @@ export class Controller {
     this.gw = null
     this.log('gateway_closed', { code: info.code, fatal: info.fatal, authFailed: info.authFailed })
     if (info.readyMs >= STABLE_SESSION_MS) this.attempt = 0
-    this.shown = false
-    this.lastSentKey = null
+    this.publishedWebsite = null
+    this.publishedRich = null
     this.notify()
     const creds = this.s.credentials
 
@@ -610,7 +573,7 @@ export class Controller {
     }
     if (info.fatal) {
       return this.fatalStop(
-        `Discord closed the connection (code ${info.code}). Check the application settings (Public Client, Social SDK) and authorize again.`,
+        `Discord closed the connection (code ${info.code}). Check the application settings (OAuth2, Social SDK) and authorize again.`,
         false,
       )
     }
@@ -673,7 +636,7 @@ export class Controller {
     const promise = (async () => {
       const tokens = await this.d.api.refresh({
         clientId: creds.clientId,
-        clientSecret: this.s.settings.clientSecret || undefined,
+        clientSecret: this.s.settings.clientSecret,
         refreshToken,
         accessToken: creds.accessToken,
         signal,
@@ -708,6 +671,11 @@ export class Controller {
   // ---- presence -----------------------------------------------------------
 
   private async applyPresence(): Promise<void> {
+    const website = this.focused || this.s.showOnUnfocus ? this.website : null
+    // A repeat notification for the same site must not cancel its logo update.
+    const rich = website ? this.richActivity : null
+    if (website && website === this.publishedWebsite && rich === this.publishedRich) return
+
     // Every call takes a ticket; anything older (late async work, queued
     // timers) sees a newer ticket and is discarded instead of restoring state.
     const seq = ++this.presenceSeq
@@ -722,139 +690,89 @@ export class Controller {
     const signal = this.abort.signal
     const stale = () => seq !== this.presenceSeq || gw !== this.gw || epoch !== this.epoch || !gw.isReady
 
-    const context = this.browser
-    if (!this.wantsPresence(context)) {
-      const reason = this.hiddenReason(context)
+    if (!website) {
+      const reason = this.focused ? 'no_context' : 'unfocused'
       if (reason !== this.lastHidden) {
         this.lastHidden = reason
         this.log('presence_hidden', { reason })
       }
       // Hiding is never rate limited or delayed.
-      if (this.shown) {
+      if (this.presenceShown) {
         gw.sendPresence(buildClearPresence())
-        this.lastSendAt = this.d.clock.now()
       }
-      this.shown = false
-      this.lastSentKey = null
+      this.publishedWebsite = null
+      this.publishedRich = null
       this.notify()
       return
     }
 
-    const wait = this.lastSendAt + PRESENCE_MIN_INTERVAL_MS - this.d.clock.now()
-    if (wait > 0) {
+    const wait = this.presenceDelay()
+    if (wait > 0 && !(this.publishedRich && !rich)) {
       this.applyTimer = this.d.clock.setTimeout(() => {
         this.applyTimer = null
-        if (gw === this.gw && epoch === this.epoch) void this.applyPresence()
+        if (!stale()) void this.applyPresence()
       }, wait)
       return
     }
 
-    const clientId = this.s.credentials?.clientId ?? this.s.settings.clientId
-    let resolvingAssets = false
-    try {
-      const now = this.d.clock.now()
-      const rendered = renderActivityTemplate(this.s.activity, context as BrowserContext, this.s.tracking, now)
-      // Re-validates the *expanded* text (length limits, images, buttons).
-      const activity = normalizeActivity(rendered)
-      // The timer comes only from the activity's raw start/end templates (blank
-      // = no timer). The helper throws a UserError (shown as trackingError) for
-      // an invalid combination such as an end without a start.
-      const timestamps = activityTimestamps(context as BrowserContext, this.s.activity)
+    const clientId = this.s.settings.clientId
+    const createdAt = this.d.clock.now()
+    const payload = (image?: string) => buildPresence({ name: website.name, image, clientId, sessionId, createdAt, rich })
+    // Publish the activity immediately; a Discord asset request can take seconds.
+    if (!gw.sendPresence(payload())) {
+      this.log('presence_failed', { errorKind: 'other' })
+      return
+    }
+    this.lastHidden = null
+    this.log('presence_sent', { imagesCount: 0 })
+    this.publishedWebsite = website
+    this.publishedRich = rich
+    this.lastSendAt = createdAt
+    this.notify()
 
-      const urls = externalUrls(activity)
-      const values = await Promise.all(urls.map((url) => this.assetCache.get(clientId, url)))
-      if (stale()) return
-      const resolvedAssets = new Map<string, string>()
-      urls.forEach((url, index) => { if (values[index]) resolvedAssets.set(url, values[index]!) })
-      const missing = urls.filter((url) => !resolvedAssets.has(url))
-      if (missing.length > 0) {
-        resolvingAssets = true
-        this.log('assets_resolving', { provider: 'discord', count: missing.length })
-        const accessToken = await this.freshAccessToken(epoch, signal)
+    for (const url of [rich?.thumbnail, website.logo]) {
+      if (!url || stale()) continue
+      let image: string | undefined
+      try {
+        image = await this.assetCache.get(clientId, url)
         if (stale()) return
-        const resolved = await this.d.api.resolveExternalAssets({ clientId, accessToken, urls: missing, signal })
-        if (epoch !== this.epoch) return
-        for (const [url, value] of resolved) {
-          resolvedAssets.set(url, value)
-          if (missing.includes(url)) void this.assetCache.set(clientId, url, value, () => epoch === this.epoch)
+        if (!image) {
+          this.log('assets_resolving', { provider: 'discord', count: 1 })
+          const accessToken = await this.freshAccessToken(epoch, signal)
+          if (stale()) return
+          const assets = await this.d.api.resolveExternalAssets({ clientId, accessToken, urls: [url], signal })
+          if (epoch !== this.epoch) return
+          image = assets.get(url)
+          if (image) {
+            void this.assetCache.set(clientId, url, image, () => epoch === this.epoch)
+            this.log('assets_resolved', { count: 1, assetKind: classifyAssetKinds([image]) })
+          }
         }
-        this.log('assets_resolved', { count: resolved.size, assetKind: classifyAssetKinds([...resolved.values()]) })
-        resolvingAssets = false
+      } catch (error) {
+        if (!stale()) this.log('assets_failed', { errorKind: classifyErrorKind(error) })
+        continue
       }
       if (stale()) return
-      // Re-check: the context may have changed while assets resolved.
-      if (!this.wantsPresence(this.browser)) return void this.applyPresence()
-
-      const payload = buildPresence({
-        activity,
-        clientId,
-        sessionId,
-        resolved: resolvedAssets,
-        createdAt: this.presenceCreatedAt || (this.presenceCreatedAt = now),
-        ...(timestamps?.start !== undefined ? { startTimestamp: timestamps.start } : {}),
-        ...(timestamps?.end !== undefined ? { endTimestamp: timestamps.end } : {}),
-      })
-      const key = JSON.stringify(payload)
-      if (this.shown && key === this.lastSentKey) return
-      if (!gw.sendPresence(payload)) {
-        // Not delivered (socket closing/failed): do not pretend it is shown. The
-        // gateway close handler owns reconnecting, so nothing else is committed.
-        this.log('presence_failed', { errorKind: 'other' })
-        this.notify()
-        return
+      if (!image) continue
+      const enriched = payload(image)
+      const sendImage = () => {
+        if (!stale() && gw.sendPresence(enriched)) this.lastSendAt = this.d.clock.now()
       }
-      this.lastHidden = null
-      this.log('presence_sent', {
-        imagesCount: (activity.largeImage ? 1 : 0) + (activity.smallImage ? 1 : 0),
-        buttonsCount: activity.buttons?.length ?? 0,
-      })
-      this.shown = true
-      this.lastSentKey = key
-      this.lastSendAt = this.d.clock.now()
-      this.notify()
-      if (this.trackingError || (this.s.status.error && this.s.status.connection === 'connected')) {
-        this.trackingError = null
-        await this.commitSafe({ status: { connection: 'connected', error: null } })
+      const wait = this.presenceDelay()
+      if (wait > 0) {
+        this.applyTimer = this.d.clock.setTimeout(() => {
+          this.applyTimer = null
+          sendImage()
+        }, wait)
+      } else {
+        sendImage()
       }
-    } catch (error) {
-      if (stale() || error instanceof SupersededError) return
-      this.log(resolvingAssets ? 'assets_failed' : 'presence_failed', { errorKind: classifyErrorKind(error) })
-      const message = error instanceof UserError || error instanceof FatalError ? error.message : 'Could not update the activity.'
-      // The expanded activity is unusable: show nothing rather than stale text.
-      if (this.shown) gw.sendPresence(buildClearPresence())
-      this.shown = false
-      this.lastSentKey = null
-      this.trackingError = message
-      await this.commitSafe({ status: { connection: 'connected', error: message } })
+      return
     }
   }
 
-  /**
-   * Publish only while tracking is ON and the context is a trackable (normal,
-   * non-private, http(s)) tab. With hideOnUnfocus (default) it must also be
-   * focused; with it off, the tracker's retained last-eligible context
-   * (`focused: false, trackable: true`) keeps showing. A focused private or
-   * internal tab is `trackable: false` and always hides.
-   */
-  private wantsPresence(context: BrowserContext | null): boolean {
-    const s = this.s
-    return (
-      s.tracking.enabled &&
-      s.activityEnabled &&
-      s.activity.name.length > 0 &&
-      context !== null &&
-      context.trackable &&
-      (context.focused || !s.tracking.hideOnUnfocus)
-    )
-  }
-
-  private hiddenReason(context: BrowserContext | null): string {
-    const s = this.s
-    if (!s.tracking.enabled) return 'tracking_off'
-    if (!s.activityEnabled || !s.activity.name) return 'activity_off'
-    if (context === null) return 'no_context'
-    if (!context.trackable) return 'untrackable'
-    return 'unfocused'
+  private presenceDelay(): number {
+    return this.lastSendAt ? this.lastSendAt + PRESENCE_MIN_INTERVAL_MS - this.d.clock.now() : 0
   }
 
   private clearApplyTimer(): void {
@@ -862,18 +780,6 @@ export class Controller {
       this.d.clock.clearTimeout(this.applyTimer)
       this.applyTimer = null
     }
-  }
-
-  /**
-   * Browser context only lives in memory, so nudge extension pages through a
-   * tiny storage revision key (no tab data) so subscribe() re-reads the snapshot.
-   */
-  private touchUi(): void {
-    if (!this.loaded || this.uiTimer !== null) return
-    this.uiTimer = this.d.clock.setTimeout(() => {
-      this.uiTimer = null
-      void this.commitSafe({ rev: this.d.clock.now() })
-    }, 300)
   }
 
   // ---- internals ----------------------------------------------------------
@@ -892,14 +798,17 @@ export class Controller {
     this.triedRefreshAfter4004 = false
     this.presenceSeq += 1
     this.clearApplyTimer()
-    this.shown = false
-    this.lastSentKey = null
+    this.publishedWebsite = null
+    this.publishedRich = null
+    this.richActivity = null
+    this.website = null
     this.lastSendAt = 0
     if (this.retryTimer !== null) {
       this.d.clock.clearTimeout(this.retryTimer)
       this.retryTimer = null
     }
     gw?.close()
+    this.notify()
   }
 
   private resetPatch(): Partial<Stored> {
@@ -921,11 +830,13 @@ export class Controller {
    * returned promise rejects with a UserError when this write fails; the chain
    * itself stays usable so later writes can recover.
    */
-  private commit(patch: Partial<Stored> & { rev?: number }): Promise<void> {
-    const { rev, ...state } = patch
-    Object.assign(this.s, state)
-    const items: Record<string, unknown> = { ...patch }
-    void rev
+  private commit(patch: Partial<Stored>): Promise<void> {
+    Object.assign(this.s, patch)
+    return this.persist(patch)
+  }
+
+  private persist(patch: Partial<Stored>): Promise<void> {
+    const items = { ...patch }
     const write = this.writeChain.then(() => this.d.storage.set(items))
     this.writeChain = write.then(
       () => undefined,
@@ -937,7 +848,7 @@ export class Controller {
   }
 
   /** Like commit() for event paths that cannot report to a caller. Never rejects. */
-  private async commitSafe(patch: Partial<Stored> & { rev?: number }): Promise<boolean> {
+  private async commitSafe(patch: Partial<Stored>): Promise<boolean> {
     try {
       await this.commit(patch)
       return true

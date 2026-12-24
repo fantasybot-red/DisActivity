@@ -1,0 +1,2 @@
+# Generated PreMiD bundles preserve upstream template-literal whitespace.
+public/activities/bundle-*.js whitespace=-blank-at-eol

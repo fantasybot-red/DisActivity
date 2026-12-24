@@ -68,7 +68,6 @@ const CATALOG: Record<string, EventSpec> = {
   refresh_started: { level: 'info', message: 'Token refresh started.' },
   refresh_succeeded: { level: 'info', message: 'Token refresh succeeded.' },
   refresh_failed: { level: 'error', message: 'Token refresh failed.', details: { errorKind: ERROR_KIND } },
-  tracking_toggled: { level: 'info', message: 'Tracking changed.', details: { enabled: bool } },
   browser_event: {
     level: 'info',
     message: 'Browser event received.',

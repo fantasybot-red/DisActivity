@@ -1,76 +1,74 @@
 import { useEffect, useState } from 'react'
+import { disconnect, getSnapshot, saveSettings, setShowOnUnfocus, startAuth, subscribe } from '@/shared/client'
 import type { Settings, Snapshot } from '@/shared/types'
-import { disconnect, getSnapshot, saveSettings, startAuth, subscribe } from '@/shared/client'
-import { toaster } from './toaster'
 
-function message(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
+type Action = 'save' | 'authorize' | 'disconnect' | 'showOnUnfocus'
+
+const actionErrors: Record<Action, string> = {
+  save: 'Could not save your application. Check the Application ID and Client Secret, then try again.',
+  authorize: 'Could not open Discord authorization. Try again.',
+  disconnect: 'Could not end the Discord connection. Try again.',
+  showOnUnfocus: 'Could not change when your status is shown. Try again.',
 }
 
-/** Snapshot plus the three actions the setup flow needs. Uses the shared client only. */
 export function useSetupFlow() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [loadFailed, setLoadFailed] = useState(false)
-  const [isSaving, setIsSaving] = useState(false)
-  const [isConnecting, setIsConnecting] = useState(false)
-  const [isDisconnecting, setIsDisconnecting] = useState(false)
+  const [pending, setPending] = useState<Action | null>(null)
+  const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    let mounted = true
-    getSnapshot()
-      .then((data) => {
-        if (mounted) setSnapshot(data)
-      })
-      .catch((err: unknown) => {
-        if (!mounted) return
-        setLoadFailed(true)
-        toaster.create({ title: message(err), type: 'error', duration: 5000 })
-      })
+    let active = true
+    let receivedUpdate = false
     const unsubscribe = subscribe((next) => {
-      if (mounted) setSnapshot(next)
+      receivedUpdate = true
+      setSnapshot(next)
     })
+    void getSnapshot().then(
+      (initial) => {
+        if (active && !receivedUpdate) setSnapshot(initial)
+      },
+      () => {
+        if (active && !receivedUpdate) setLoadFailed(true)
+      },
+    )
     return () => {
-      mounted = false
+      active = false
       unsubscribe()
     }
   }, [])
 
-  const save = async (settings: Settings): Promise<boolean> => {
-    setIsSaving(true)
+  async function run(action: Action, command: () => Promise<Snapshot>) {
+    setPending(action)
+    setError(null)
     try {
-      setSnapshot(await saveSettings(settings))
-      toaster.create({ title: 'Credentials saved.', type: 'success', duration: 3000 })
+      const next = await command()
+      setSnapshot(next)
       return true
-    } catch (err: unknown) {
-      toaster.create({ title: `Failed to save credentials: ${message(err)}`, type: 'error', duration: 5000 })
+    } catch {
+      setError(actionErrors[action])
       return false
     } finally {
-      setIsSaving(false)
+      setPending(null)
     }
   }
 
-  const connect = async () => {
-    setIsConnecting(true)
-    try {
-      setSnapshot(await startAuth())
-      toaster.create({ title: 'Opened Discord authorization tab.', type: 'info', duration: 4000 })
-    } catch (err: unknown) {
-      toaster.create({ title: `Connection failed: ${message(err)}`, type: 'error', duration: 5000 })
-    } finally {
-      setIsConnecting(false)
+  async function authorize(settings?: Settings, onSaved?: () => void) {
+    if (settings) {
+      if (!(await run('save', () => saveSettings(settings)))) return
+      onSaved?.()
     }
+    await run('authorize', startAuth)
   }
 
-  const cancel = async () => {
-    setIsDisconnecting(true)
-    try {
-      setSnapshot(await disconnect())
-    } catch (err: unknown) {
-      toaster.create({ title: `Failed to disconnect: ${message(err)}`, type: 'error', duration: 5000 })
-    } finally {
-      setIsDisconnecting(false)
-    }
+  return {
+    snapshot,
+    loadFailed,
+    pending,
+    error,
+    authorize,
+    endConnection: () => run('disconnect', disconnect),
+    changeShowOnUnfocus: (enabled: boolean) =>
+      run('showOnUnfocus', () => setShowOnUnfocus(enabled)),
   }
-
-  return { snapshot, loadFailed, isSaving, isConnecting, isDisconnecting, save, connect, cancel }
 }
