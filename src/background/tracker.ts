@@ -1,4 +1,6 @@
-﻿const NO_WINDOW = -1
+import { matchWebsite } from '../lib/premid.ts'
+
+const NO_WINDOW = -1
 
 type ActiveTab = Pick<chrome.tabs.Tab, 'id' | 'windowId' | 'url' | 'pendingUrl' | 'incognito'>
 
@@ -39,14 +41,14 @@ export class Tracker {
       this.deps.paused?.('blur')
       return
     }
-    if (this.windowId !== windowId) this.invalidate()
+    if (this.windowId !== windowId) this.beginSwitch()
     this.windowId = windowId
     this.refresh()
   }
 
   onTabActivated({ windowId }: { windowId: number }): void {
     if (this.blurred || (this.windowId !== undefined && this.windowId !== windowId)) return
-    this.invalidate()
+    this.beginSwitch()
     this.refresh()
   }
 
@@ -59,18 +61,21 @@ export class Tracker {
     if (this.tabId !== undefined && tabId !== this.tabId) return
     if (change.url === undefined && change.status === undefined) return
     const navigation = tab.pendingUrl || change.url
-    if (navigation && navigation !== this.url) this.invalidate()
-    // A reload keeps the same site. Wait for its new document before sampling.
-    if (change.status === 'loading') {
-      this.revision++
-      this.deps.paused?.('reload')
+    if (navigation && navigation !== this.url) {
+      if (matchWebsite(navigation)) this.beginSwitch()
+      else this.invalidate()
+    }
+    // Chrome can report a committed URL together with loading. Don't wait
+    // for complete to publish the site; the reader checks document readiness.
+    if (change.status === 'loading' && !change.url) {
+      if (!navigation || navigation === this.url) this.beginSwitch()
       return
     }
     this.refresh()
   }
 
   onTabRemoved(tabId: number, windowId?: number): void {
-    if (tabId !== this.tabId && !(this.tabId === undefined && windowId === this.windowId)) return
+    if (tabId !== this.tabId && tabId !== this.publishedTabId && !(this.tabId === undefined && windowId === this.windowId)) return
     this.invalidate()
     this.refresh()
   }
@@ -101,10 +106,20 @@ export class Tracker {
   private accept(tab: ActiveTab): void {
     this.windowId = tab.windowId
     this.tabId = tab.id
-    if (tab.pendingUrl && tab.pendingUrl === this.url && tab.id === this.publishedTabId) return
-    const url = tab.pendingUrl ? null : tab.url
+    if (tab.pendingUrl) {
+      if (matchWebsite(tab.pendingUrl)) this.deps.paused?.('reload')
+      else this.publish(null)
+      return
+    }
+    const url = tab.url
     this.publish(url && /^https?:\/\//i.test(url) ? url : null, tab.id)
     this.deps.resumed?.()
+  }
+
+  private beginSwitch(): void {
+    this.revision++
+    this.tabId = undefined
+    if (this.enabled) this.deps.paused?.('reload')
   }
 
   private invalidate(): void {

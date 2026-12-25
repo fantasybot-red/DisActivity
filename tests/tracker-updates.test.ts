@@ -37,9 +37,9 @@ test('observes the focused window only and ignores inactive tabs and other windo
   assert.equal(pending.length, 0)
   assert.deepEqual(emitted, [youtube])
   tracker.onFocusChanged(2)
-  assert.deepEqual(emitted, [youtube, null])
+  assert.deepEqual(emitted, [youtube])
   await settle(tab(4, twitch, 2))
-  assert.deepEqual(emitted, [youtube, null, twitch])
+  assert.deepEqual(emitted, [youtube, twitch])
 })
 
 test('blur retains the last activity, cancels stale reads and refreshes on refocus', async () => {
@@ -154,4 +154,24 @@ test('a second refresh can already be pending when the previous completion is qu
   tracker.onTabUpdated(1, { status: 'complete' }, { active: true, windowId: 1 })
   await settle(tab(1, youtube))
   assert.deepEqual(emitted, [youtube])
+})
+
+test('pending supported navigation waits for commit, then SPA and tab switches replace directly', async () => {
+  const { tracker, emitted, settle } = rig()
+  const active = { active: true, windowId: 1 }
+  tracker.setEnabled(true)
+  await settle(tab(1, youtube))
+  tracker.onTabUpdated(1, { status: 'loading' }, { ...active, pendingUrl: twitch })
+  assert.deepEqual(emitted, [youtube])
+  tracker.onTabUpdated(1, { status: 'loading', url: twitch }, active)
+  await settle(tab(1, twitch))
+  const next = twitch + '/videos'
+  tracker.onTabUpdated(1, { url: next }, active)
+  await settle(tab(1, next))
+  tracker.onTabActivated({ windowId: 1 })
+  await settle(tab(2, youtube))
+  assert.deepEqual(emitted, [youtube, twitch, next, youtube])
+  tracker.onTabActivated({ windowId: 1 })
+  await settle({ ...tab(3, twitch), incognito: true })
+  assert.deepEqual(emitted, [youtube, twitch, next, youtube, null])
 })

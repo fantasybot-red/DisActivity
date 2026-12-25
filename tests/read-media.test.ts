@@ -223,3 +223,10 @@ test('no focused window is not a missing video and must not trigger page injecti
   assert.equal(await readActiveMedia(target, async () => undefined, () => true), undefined)
   assert.deepEqual(calls, [])
 })
+
+test('loading documents do not confirm a missing activity or inject a reader', async (t) => {
+  const { target, calls } = mockBrowser(t, 'https://www.youtube.com/watch?v=abc12345_XY')
+  const result = await readActiveMedia(target, async () => ({ ...target, status: 'loading' as const }), () => true)
+  assert.equal(result, undefined)
+  assert.deepEqual(calls, [])
+})

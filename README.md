@@ -31,7 +31,7 @@ Use a dedicated application you control. DisActivity stores the client secret an
 - **On:** Discord keeps showing your last activity while you use another app. DisActivity pauses page reads until you return to Chrome.
 - **Off:** DisActivity clears your status when Chrome loses focus and restores it when you return.
 
-Closing the tracked tab, leaving the supported page, or switching to an unsupported, internal, or incognito page clears the previous activity. The last activity is kept in memory, not restored from a browsing history after a worker restart.
+When you switch between supported pages, DisActivity replaces the old status without clearing it first. Rapid changes are grouped so the latest activity wins. Closing the tracked tab or switching to an unsupported, internal, or incognito page clears the previous activity. The last activity is kept in memory, not restored from a browsing history after a worker restart.
 
 ## Website support and privacy
 

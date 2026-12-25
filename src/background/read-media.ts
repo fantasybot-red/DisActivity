@@ -79,7 +79,9 @@ export async function readActiveMedia(
   if (!await chrome.permissions.contains({ origins: [`${url.origin}/*`] })) return null
   const tab = await getActiveTab()
   if (tab === undefined) return undefined
-  if (!enabled() || tab?.status === 'loading' || tab?.id !== target.id || tab.url !== target.url || tab.pendingUrl || tab.incognito) return null
+  if (!enabled() || tab?.id !== target.id || tab.url !== target.url || tab.pendingUrl || tab.incognito) return null
+  // Loading is not evidence that the replacement page has no activity.
+  if (tab.status === 'loading') return undefined
 
   const injection = { target: { tabId: target.id, frameIds: [0] }, world: 'ISOLATED' as const }
   // The packaged activity is loaded on demand, not imported into the worker.

@@ -82,6 +82,17 @@ function hasApplication(settings: Settings): boolean {
 /** Discord limits presence updates; tab-driven updates are coalesced to this. */
 export const PRESENCE_MIN_INTERVAL_MS = 1_500
 
+function sameActivity(next: RichActivity | null, prev: RichActivity | null): boolean {
+  if (next === prev) return true
+  if (!next || !prev) return false
+  if (next.details !== prev.details || next.state !== prev.state || next.type !== prev.type ||
+    next.playbackRate !== prev.playbackRate || next.thumbnail !== prev.thumbnail ||
+    JSON.stringify(next.buttons) !== JSON.stringify(prev.buttons)) return false
+  if (next.endTimestamp === undefined || prev.endTimestamp === undefined) return next.endTimestamp === prev.endTimestamp
+  return Math.abs(next.endTimestamp - prev.endTimestamp) < 1250 &&
+    Math.abs((next.startTimestamp ?? 0) - (prev.startTimestamp ?? 0)) < 1250
+}
+
 export class Controller {
   private readonly d: ControllerDeps
   private s!: Stored
@@ -105,6 +116,7 @@ export class Controller {
   private publishedWebsite: typeof this.website = null
   private richActivity: RichActivity | null = null
   private publishedRich: RichActivity | null = null
+  private resolvedImage: { url: string; value: string; expiresAt: number } | null = null
   private applyTimer: unknown = null
   private readonly listeners = new Set<() => void>()
   private lastHidden: string | null = null
@@ -472,13 +484,21 @@ export class Controller {
   updateRichActivity(activity: RichActivity | null): void {
     const next = this.connected && this.website ? activity : null
     const prev = this.richActivity
-    if (next === prev || (next && prev && next.details === prev.details && next.state === prev.state && next.type === prev.type &&
-      next.playbackRate === prev.playbackRate && next.thumbnail === prev.thumbnail && JSON.stringify(next.buttons) === JSON.stringify(prev.buttons) &&
-      ((next.endTimestamp === undefined && prev.endTimestamp === undefined) ||
-        (next.endTimestamp !== undefined && prev.endTimestamp !== undefined && Math.abs(next.endTimestamp - prev.endTimestamp) < 1250 &&
-          Math.abs((next.startTimestamp ?? 0) - (prev.startTimestamp ?? 0)) < 1250)))) return
+    if (sameActivity(next, prev)) return
     this.richActivity = next
     void this.applyPresence()
+  }
+
+  // Stop queued sends from the old document without withdrawing the visible status.
+  pausePresenceUpdates(): void {
+    this.presenceSeq++
+    this.clearApplyTimer()
+    this.richActivity = this.website === this.publishedWebsite ? this.publishedRich : null
+  }
+
+  resumePresenceUpdates(): void {
+    // A reload can interrupt a queued site change without emitting a new URL.
+    if (this.website && this.website !== this.publishedWebsite && this.applyTimer === null) void this.applyPresence()
   }
 
   updateActiveTab(url: string | null): void {
@@ -553,6 +573,7 @@ export class Controller {
   private async onGatewayClose(gw: GatewayConnection, epoch: number, info: CloseInfo): Promise<void> {
     if (gw !== this.gw || epoch !== this.epoch) return
     this.gw = null
+    this.resolvedImage = null
     this.log('gateway_closed', { code: info.code, fatal: info.fatal, authFailed: info.authFailed })
     if (info.readyMs >= STABLE_SESSION_MS) this.attempt = 0
     this.publishedWebsite = null
@@ -674,7 +695,7 @@ export class Controller {
     const website = this.focused || this.s.showOnUnfocus ? this.website : null
     // A repeat notification for the same site must not cancel its logo update.
     const rich = website ? this.richActivity : null
-    if (website && website === this.publishedWebsite && rich === this.publishedRich) return
+    if (website && website === this.publishedWebsite && sameActivity(rich, this.publishedRich)) return
 
     // Every call takes a ticket; anything older (late async work, queued
     // timers) sees a newer ticket and is discarded instead of restoring state.
@@ -691,6 +712,7 @@ export class Controller {
     const stale = () => seq !== this.presenceSeq || gw !== this.gw || epoch !== this.epoch || !gw.isReady
 
     if (!website) {
+      this.resolvedImage = null
       const reason = this.focused ? 'no_context' : 'unfocused'
       if (reason !== this.lastHidden) {
         this.lastHidden = reason
@@ -707,7 +729,7 @@ export class Controller {
     }
 
     const wait = this.presenceDelay()
-    if (wait > 0 && !(this.publishedRich && !rich)) {
+    if (wait > 0) {
       this.applyTimer = this.d.clock.setTimeout(() => {
         this.applyTimer = null
         if (!stale()) void this.applyPresence()
@@ -719,17 +741,21 @@ export class Controller {
     const createdAt = this.d.clock.now()
     const payload = (image?: string) => buildPresence({ name: website.name, image, clientId, sessionId, createdAt, rich })
     // Publish the activity immediately; a Discord asset request can take seconds.
-    if (!gw.sendPresence(payload())) {
+    const preferred = rich?.thumbnail || website.logo
+    const cached = this.resolvedImage
+    const existing = cached && cached.url === preferred && cached.expiresAt > createdAt ? cached.value : undefined
+    if (!gw.sendPresence(payload(existing))) {
       this.log('presence_failed', { errorKind: 'other' })
       return
     }
     this.lastHidden = null
-    this.log('presence_sent', { imagesCount: 0 })
+    this.log('presence_sent', { imagesCount: existing ? 1 : 0 })
     this.publishedWebsite = website
     this.publishedRich = rich
     this.lastSendAt = createdAt
     this.notify()
 
+    if (existing) return
     for (const url of [rich?.thumbnail, website.logo]) {
       if (!url || stale()) continue
       let image: string | undefined
@@ -754,6 +780,7 @@ export class Controller {
       }
       if (stale()) return
       if (!image) continue
+      this.resolvedImage = { url, value: image, expiresAt: this.d.clock.now() + 60_000 }
       const enriched = payload(image)
       const sendImage = () => {
         if (!stale() && gw.sendPresence(enriched)) this.lastSendAt = this.d.clock.now()
@@ -791,6 +818,7 @@ export class Controller {
     this.abort = new AbortController()
     const gw = this.gw
     this.gw = null
+    this.resolvedImage = null
     this.connecting = false
     this.refreshing = null
     this.attempt = 0

@@ -71,7 +71,7 @@ const richPresence = new RichPresenceSampler({
   read: (target) => readActiveMedia(target, queryFocusedTab, () =>
     !paused && controller.connected && focusedTab?.id === target.id && focusedTab.url === target.url),
   emit: (activity) => controller.updateRichActivity(activity),
-  schedule: (fn) => setTimeout(fn, 1000),
+  schedule: (fn, delayMs) => setTimeout(fn, delayMs),
   cancel: (timer) => clearTimeout(timer),
 })
 
@@ -94,16 +94,19 @@ const tracker = new Tracker({
     paused = true
     richPresence.pause()
     if (reason === 'blur') controller.setFocused(false)
+    else controller.pausePresenceUpdates()
   },
   resumed: () => {
     controller.setFocused(true)
-    if (!paused) return
+    if (!paused) return richPresence.refresh()
     paused = false
+    controller.resumePresenceUpdates()
     syncRichPresence()
   },
   emit: (url, id) => {
     focusedTab = url && id !== undefined ? { id, url } : null
     controller.updateActiveTab(url)
+    if (url && !url.startsWith('https://')) controller.updateRichActivity(null)
     syncRichPresence()
   },
 })
@@ -146,7 +149,13 @@ chrome.tabs.onActivated.addListener((info) => {
   void ready.then((error) => { if (!error) tracker.onTabActivated(info) })
 })
 chrome.tabs.onUpdated.addListener((id, change, tab) => {
-  void ready.then((error) => { if (!error) tracker.onTabUpdated(id, change, tab) })
+  void ready.then((error) => {
+    if (error) return
+    tracker.onTabUpdated(id, change, tab)
+    if (tab.active && !tab.pendingUrl && (change.title !== undefined || change.audible !== undefined)) {
+      richPresence.refresh(id)
+    }
+  })
 })
 chrome.tabs.onRemoved.addListener((id, info) => {
   void ready.then((error) => { if (!error) tracker.onTabRemoved(id, info.windowId) })

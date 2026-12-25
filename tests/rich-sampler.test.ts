@@ -30,10 +30,10 @@ test('samples only enabled, supported active pages and drops results after navig
   sampler.update(true, next)
   reads[0].resolve({ details: 'Stale title', state: '' })
   await tick()
-  assert.deepEqual(results, [null])
+  assert.deepEqual(results, [])
   reads[1].resolve(activity)
   await tick()
-  assert.deepEqual(results, [null, activity])
+  assert.deepEqual(results, [activity])
   assert.equal(timers.size, 1)
   sampler.update(false, next)
   assert.equal(timers.size, 0)
@@ -89,4 +89,30 @@ test('a hidden player followed by Chrome focus loss keeps the full activity unti
   scheduled()
   await tick()
   assert.deepEqual(results, [video, null], 'confirmed absence on refocus clears the details')
+})
+
+test('page events wake only the current sampler and never overlap a read', async () => {
+  const delays: number[] = []
+  const results: (RichActivity | null)[] = []
+  const samples = [null, activity]
+  let reads = 0
+  const sampler = new RichPresenceSampler({
+    read: async () => { reads++; return samples.shift() },
+    emit: (value) => results.push(value),
+    schedule: (_, delay) => { delays.push(delay); return 1 as unknown as ReturnType<typeof setTimeout> },
+    cancel: () => {},
+  })
+  sampler.update(true, first)
+  await tick()
+  sampler.refresh(2)
+  assert.equal(reads, 1)
+  sampler.refresh(1)
+  sampler.refresh(1)
+  await tick()
+  assert.equal(reads, 2)
+  assert.deepEqual(delays, [350, 1000])
+  assert.deepEqual(results, [activity])
+  sampler.pause()
+  sampler.refresh(1)
+  assert.equal(reads, 2)
 })
