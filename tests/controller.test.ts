@@ -854,3 +854,26 @@ test('a text change reuses resolved artwork without sending a second image frame
   assert.equal(frames.length, 2)
   assert.equal(frames[1].d.activities[0].assets.large_image, 'mp:external/logo')
 })
+
+test('tab time survives browsing updates, defers to media timing and disappears on clear', async () => {
+  const rig = makeRig()
+  const socket = await signIn(rig)
+  const opened = rig.clock.now() - 90_000
+  const latest = () => socket.sent.filter(p => p.op === 3).at(-1)!.d.activities[0]
+  rig.c.updateActiveTab('https://github.com/', opened)
+  assert.deepEqual(latest().timestamps, { start: opened })
+  rig.c.updateRichActivity({ type: 0, details: 'Browsing', state: '', startTimestamp: rig.clock.now() })
+  rig.clock.advance(1500)
+  assert.equal(rig.c.snapshot().activityStart, opened)
+  assert.equal(latest().timestamps.start, opened)
+  rig.c.updateRichActivity({ details: 'No timer', state: '' })
+  rig.clock.advance(1500)
+  assert.deepEqual(latest().timestamps, { start: opened })
+  const end = rig.clock.now() + 120_000
+  rig.c.updateRichActivity({ details: 'Remaining', state: '', endTimestamp: end })
+  rig.clock.advance(1500)
+  assert.deepEqual(latest().timestamps, { end })
+  assert.equal(rig.c.snapshot().activityStart, null)
+  rig.c.updateActiveTab(null)
+  assert.equal(rig.c.snapshot().activityStart, null)
+})

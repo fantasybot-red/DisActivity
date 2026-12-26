@@ -14,13 +14,16 @@ test('rapid supported navigation replaces the status once; internal pages clear 
   const tab = { id: 7, active: true, windowId: 1, incognito: false, url: 'https://www.youtube.com/', status: 'complete' }
   const event = { addListener() {} }
   const area = { async get() { return {} }, async set() {}, async remove() {}, async setAccessLevel() {} }
-  type Listener = (id: number, change: { url: string; status: string }, current: typeof tab) => void
+  type Listener = (id: number, change: { url?: string; status: string }, current: typeof tab) => void
   let update!: Listener
+  let created!: (tab: typeof tab) => void
+  let activate!: (info: { windowId: number; tabId: number }) => void
   const browser = {
     storage: { local: { ...area, async get() { return stored } }, session: area },
     runtime: { getURL: () => `chrome-extension://${'e'.repeat(32)}/callback.html`, async sendMessage() {}, onMessage: event, onInstalled: event, onStartup: event },
     windows: { onFocusChanged: event, onRemoved: event, getLastFocused: async () => ({ id: 1, focused: true, type: 'normal' }) },
-    tabs: { query: async () => [{ ...tab }], onActivated: event, onRemoved: event, onReplaced: event,
+    tabs: { query: async () => [{ ...tab }], onActivated: { addListener(fn: typeof activate) { activate = fn } },
+      onCreated: { addListener(fn: typeof created) { created = fn } }, onRemoved: event, onReplaced: event,
       onUpdated: { addListener(fn: Listener) { update = fn } } },
     alarms: { create() {}, clear() {}, onAlarm: event },
     action: { async setBadgeText() {}, async setTitle() {} },
@@ -28,12 +31,16 @@ test('rapid supported navigation replaces the status once; internal pages clear 
   }
   let receive!: (packet: unknown) => void
   const frames: (string | null)[] = []
+  const starts: number[] = []
   class Socket {
     onmessage!: (event: { data: string }) => void
     constructor() { receive = (packet) => this.onmessage({ data: JSON.stringify(packet) }) }
     send(data: string) {
       const packet = JSON.parse(data)
-      if (packet.op === 3) frames.push(packet.d.activities[0]?.details ?? null)
+      if (packet.op === 3) {
+        frames.push(packet.d.activities[0]?.details ?? null)
+        starts.push(packet.d.activities[0]?.timestamps?.start)
+      }
     }
   }
   for (const [key, value] of Object.entries({ chrome: browser, WebSocket: Socket, fetch: async () => new Response('[]') })) {
@@ -62,6 +69,22 @@ test('rapid supported navigation replaces the status once; internal pages clear 
   t.mock.timers.tick(PRESENCE_MIN_INTERVAL_MS)
   await tick()
   assert.deepEqual(frames, ['YouTube', 'GitHub'], 'same-site change does not resend the site label')
+  const opened = Date.now()
+  created({ ...tab, id: 9 })
+  t.mock.timers.tick(500)
+  tab.id = 9
+  tab.url = 'https://www.youtube.com/watch?v=abc12345_XY'
+  activate({ tabId: tab.id, windowId: 1 })
+  update(tab.id, { status: 'loading' }, tab)
+  await tick()
+  assert.deepEqual(frames, ['YouTube', 'GitHub', 'YouTube'])
+  tab.id = 7
+  tab.url = 'https://github.com/topics'
+  activate({ tabId: tab.id, windowId: 1 })
+  await tick()
+  t.mock.timers.tick(PRESENCE_MIN_INTERVAL_MS)
+  await tick()
+  assert.deepEqual(starts, [1_000_000, 1_000_000, opened, 1_000_000])
   await navigate('chrome://settings/')
-  assert.deepEqual(frames, ['YouTube', 'GitHub', null])
+  assert.deepEqual(frames, ['YouTube', 'GitHub', 'YouTube', 'GitHub', null])
 })

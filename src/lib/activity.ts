@@ -29,10 +29,11 @@ interface WebsitePresence {
   name: string
   image?: string
   createdAt: number
+  tabStart?: number
   rich?: RichActivity | null
 }
 
-export function buildPresence({ clientId, sessionId, name, image, createdAt, rich }: WebsitePresence): PresenceUpdate {
+export function buildPresence({ clientId, sessionId, name, image, createdAt, tabStart, rich }: WebsitePresence): PresenceUpdate {
   const label = name.slice(0, MAX_FIELD_LENGTH)
   return {
     ...buildClearPresence(),
@@ -44,7 +45,7 @@ export function buildPresence({ clientId, sessionId, name, image, createdAt, ric
       ...(rich?.state ? { state: rich.state.slice(0, MAX_FIELD_LENGTH) } : {}),
       ...(rich && (rich.startTimestamp !== undefined || rich.endTimestamp !== undefined) ? {
         timestamps: { start: rich.startTimestamp, end: rich.endTimestamp },
-      } : {}),
+      } : tabStart !== undefined ? { timestamps: { start: tabStart } } : {}),
       ...(rich?.buttons?.length ? {
         buttons: rich.buttons.map(({ label }) => label),
         metadata: { button_urls: rich.buttons.map(({ url }) => url) },

@@ -80,10 +80,11 @@ export async function readActiveMedia(
   const tab = await getActiveTab()
   if (tab === undefined) return undefined
   if (!enabled() || tab?.id !== target.id || tab.url !== target.url || tab.pendingUrl || tab.incognito) return null
-  // Loading is not evidence that the replacement page has no activity.
-  if (tab.status === 'loading') return undefined
 
-  const injection = { target: { tabId: target.id, frameIds: [0] }, world: 'ISOLATED' as const }
+  // A committed document can already have usable media long before load.
+  // Until then a missing player is not evidence that playback stopped.
+  const missing = tab.status === 'loading' ? undefined : null
+  const injection = { target: { tabId: target.id, frameIds: [0] }, world: 'ISOLATED' as const, injectImmediately: true }
   // The packaged activity is loaded on demand, not imported into the worker.
   const sampleActivity = async () => {
     if (!script || !enabled()) return null
@@ -95,7 +96,7 @@ export async function readActiveMedia(
     if (frame?.result?.needsBundle) {
       await chrome.scripting.executeScript({
         target: { tabId: target.id, documentIds: [frame.documentId] },
-        world: 'ISOLATED', files: [`activities/bundle-${script}.js`],
+        world: 'ISOLATED', injectImmediately: true, files: [`activities/bundle-${script}.js`],
       })
       if (!enabled()) return null
       ;[frame] = await sample()
@@ -108,13 +109,13 @@ export async function readActiveMedia(
   // local player there while using the original activity for supported browsing.
   if (reader !== 'youtube' && reader !== 'netflix') {
     const original = await sampleActivity()
-    if (original || !reader || !enabled()) return original
+    if (original || !reader || !enabled()) return original ?? missing
   }
   if (!reader || !enabled()) return null
   const [frame] = await chrome.scripting.executeScript({ ...injection, func: readers[reader], args: [target.url] })
   if (!enabled()) return null
   const activity = mediaPresence(frame?.result, Date.now())
-  if (!activity) return null
+  if (!activity) return missing
   if (reader === 'netflix') {
     const id = url.pathname.match(/^\/watch\/(\d+)\/?$/)?.[1]
     if (id) activity.buttons = [{ label: 'Watch on Netflix', url: `https://www.netflix.com/watch/${id}` }]
@@ -122,7 +123,7 @@ export async function readActiveMedia(
   }
   if (reader !== 'youtube') return activity
 
-  const original = await sampleActivity()
+  const original = tab.status === 'loading' ? null : await sampleActivity()
   if (!enabled()) return null
   // Use PreMiD's player details when it recognizes the same title. Keep the
   // local timer (which knows the actual playback rate) and sanitized links.

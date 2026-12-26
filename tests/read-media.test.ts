@@ -28,6 +28,7 @@ function mockBrowser(t: import('node:test').TestContext, url: string, granted = 
       return granted
     } },
     scripting: { executeScript: async (options: chrome.scripting.ScriptInjection<unknown[], unknown>) => {
+      assert.equal(options.injectImmediately, true)
       if (options.files) {
         const [file] = options.files
         assert.match(file, /^activities\/bundle-\d{2}\.js$/)
@@ -224,9 +225,14 @@ test('no focused window is not a missing video and must not trigger page injecti
   assert.deepEqual(calls, [])
 })
 
-test('loading documents do not confirm a missing activity or inject a reader', async (t) => {
-  const { target, calls } = mockBrowser(t, 'https://www.youtube.com/watch?v=abc12345_XY')
-  const result = await readActiveMedia(target, async () => ({ ...target, status: 'loading' as const }), () => true)
-  assert.equal(result, undefined)
+test('committed YouTube player is available before load but pending documents stay private', async (t) => {
+  const { target, calls, elements } = mockBrowser(t, 'https://www.youtube.com/watch?v=abc12345_XY')
+  const tab = { ...target, status: 'loading' as const }
+  await readActiveMedia(target, async () => ({ ...tab, pendingUrl: 'https://github.com/' }), () => true)
   assert.deepEqual(calls, [])
+  const read = () => readActiveMedia(target, async () => tab, () => true)
+  assert.equal(await read(), undefined)
+  elements.set('#movie_player video.html5-main-video', { ...video, closest: () => null })
+  assert.equal((await read())?.details, 'Sample show')
+  assert.deepEqual(calls, ['readYouTubePage', 'readYouTubePage'])
 })

@@ -112,6 +112,8 @@ export class Controller {
   private focused = true
   private readonly assetCache: AssetCache
   private website: ReturnType<typeof matchWebsite> = null
+  private tabStart: number | undefined
+  private publishedTabStart: number | undefined
   private lastSendAt = 0
   private publishedWebsite: typeof this.website = null
   private richActivity: RichActivity | null = null
@@ -264,6 +266,11 @@ export class Controller {
     return this.gw?.isReady === true
   }
 
+  get activityStart(): number | null {
+    if (!this.publishedWebsite) return null
+    return this.publishedRich?.startTimestamp ?? (this.publishedRich?.endTimestamp === undefined ? this.publishedTabStart ?? null : null)
+  }
+
   get publishedActivity(): RichActivity | null {
     return this.publishedRich
   }
@@ -282,7 +289,7 @@ export class Controller {
       activityImage: this.publishedRich?.thumbnail ?? (this.publishedWebsite?.logo || null),
       activitySampledAt: this.publishedRich?.sampledAt ?? null,
       activityPlaybackRate: this.publishedRich?.playbackRate ?? 1,
-      activityStart: this.publishedRich?.startTimestamp ?? null,
+      activityStart: this.activityStart,
       activityEnd: this.publishedRich?.endTimestamp ?? null,
       activityButtons: this.publishedRich?.buttons?.map((button) => ({ ...button })) ?? [],
       settings: { clientId: s.settings.clientId },
@@ -482,7 +489,13 @@ export class Controller {
   }
 
   updateRichActivity(activity: RichActivity | null): void {
-    const next = this.connected && this.website ? activity : null
+    let next = this.connected && this.website ? activity : null
+    // Bundled browsing scripts often initialize a new start time on every read.
+    // Don't replace a real media timeline or a countdown with the tab clock.
+    if (next?.type === 0 && next.endTimestamp === undefined && this.tabStart !== undefined &&
+      next.startTimestamp !== undefined && Math.abs(next.startTimestamp - this.d.clock.now()) < 2000) {
+      next = { ...next, startTimestamp: this.tabStart }
+    }
     const prev = this.richActivity
     if (sameActivity(next, prev)) return
     this.richActivity = next
@@ -493,17 +506,19 @@ export class Controller {
   pausePresenceUpdates(): void {
     this.presenceSeq++
     this.clearApplyTimer()
-    this.richActivity = this.website === this.publishedWebsite ? this.publishedRich : null
+    this.richActivity = this.website === this.publishedWebsite && this.tabStart === this.publishedTabStart ? this.publishedRich : null
   }
 
   resumePresenceUpdates(): void {
     // A reload can interrupt a queued site change without emitting a new URL.
-    if (this.website && this.website !== this.publishedWebsite && this.applyTimer === null) void this.applyPresence()
+    if (this.website && (this.website !== this.publishedWebsite || this.tabStart !== this.publishedTabStart) && this.applyTimer === null) void this.applyPresence()
   }
 
-  updateActiveTab(url: string | null): void {
+  updateActiveTab(url: string | null, openedAt?: number): void {
     const website = url ? matchWebsite(url) : null
-    if (website === this.website) return
+    const start = website ? openedAt ?? this.tabStart ?? this.d.clock.now() : undefined
+    if (website === this.website && start === this.tabStart) return
+    this.tabStart = start
     this.website = website
     this.richActivity = null
     this.log('context_updated', { trackable: website !== null })
@@ -695,7 +710,7 @@ export class Controller {
     const website = this.focused || this.s.showOnUnfocus ? this.website : null
     // A repeat notification for the same site must not cancel its logo update.
     const rich = website ? this.richActivity : null
-    if (website && website === this.publishedWebsite && sameActivity(rich, this.publishedRich)) return
+    if (website && website === this.publishedWebsite && this.tabStart === this.publishedTabStart && sameActivity(rich, this.publishedRich)) return
 
     // Every call takes a ticket; anything older (late async work, queued
     // timers) sees a newer ticket and is discarded instead of restoring state.
@@ -739,7 +754,8 @@ export class Controller {
 
     const clientId = this.s.settings.clientId
     const createdAt = this.d.clock.now()
-    const payload = (image?: string) => buildPresence({ name: website.name, image, clientId, sessionId, createdAt, rich })
+    const tabStart = this.tabStart
+    const payload = (image?: string) => buildPresence({ name: website.name, image, clientId, sessionId, createdAt, tabStart, rich })
     // Publish the activity immediately; a Discord asset request can take seconds.
     const preferred = rich?.thumbnail || website.logo
     const cached = this.resolvedImage
@@ -750,6 +766,7 @@ export class Controller {
     }
     this.lastHidden = null
     this.log('presence_sent', { imagesCount: existing ? 1 : 0 })
+    this.publishedTabStart = tabStart
     this.publishedWebsite = website
     this.publishedRich = rich
     this.lastSendAt = createdAt
@@ -830,6 +847,7 @@ export class Controller {
     this.publishedRich = null
     this.richActivity = null
     this.website = null
+    this.tabStart = undefined
     this.lastSendAt = 0
     if (this.retryTimer !== null) {
       this.d.clock.clearTimeout(this.retryTimer)

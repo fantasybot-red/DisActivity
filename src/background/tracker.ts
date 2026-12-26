@@ -52,7 +52,7 @@ export class Tracker {
     this.refresh()
   }
 
-  onTabUpdated(tabId: number, change: { url?: string; status?: string }, tab: { active: boolean; windowId: number; pendingUrl?: string }): void {
+  onTabUpdated(tabId: number, change: { url?: string; status?: string }, tab: { active: boolean; windowId: number; url?: string; pendingUrl?: string }): void {
     if (this.blurred) {
       if (tabId === this.publishedTabId && (tab.pendingUrl || (change.url && change.url !== this.url))) this.invalidate()
       return
@@ -60,7 +60,7 @@ export class Tracker {
     if (!this.enabled || !tab.active || (this.windowId !== undefined && this.windowId !== tab.windowId)) return
     if (this.tabId !== undefined && tabId !== this.tabId) return
     if (change.url === undefined && change.status === undefined) return
-    const navigation = tab.pendingUrl || change.url
+    const navigation = tab.pendingUrl || change.url || tab.url
     if (navigation && navigation !== this.url) {
       if (matchWebsite(navigation)) this.beginSwitch()
       else this.invalidate()
@@ -69,7 +69,9 @@ export class Tracker {
     // for complete to publish the site; the reader checks document readiness.
     if (change.status === 'loading' && !change.url) {
       if (!navigation || navigation === this.url) this.beginSwitch()
-      return
+      // A status-only event can arrive after activation or a URL event.
+      // Recheck the committed tab rather than cancelling its read until complete.
+      if (!tab.url || tab.pendingUrl) return
     }
     this.refresh()
   }

@@ -65,6 +65,8 @@ const controller = new Controller({
   redirectUri: chrome.runtime.getURL('callback.html'),
 })
 
+// Keep only tab IDs and times in worker memory; no background URLs or titles.
+const openedAt = new Map<number, number>()
 let paused = false
 let focusedTab: { id: number; url: string } | null = null
 const richPresence = new RichPresenceSampler({
@@ -105,7 +107,8 @@ const tracker = new Tracker({
   },
   emit: (url, id) => {
     focusedTab = url && id !== undefined ? { id, url } : null
-    controller.updateActiveTab(url)
+    if (id !== undefined && !openedAt.has(id)) openedAt.set(id, Date.now())
+    controller.updateActiveTab(url, id === undefined ? undefined : openedAt.get(id))
     if (url && !url.startsWith('https://')) controller.updateRichActivity(null)
     syncRichPresence()
   },
@@ -122,12 +125,14 @@ function syncTracking(): void {
 
 void chrome.action.setBadgeText({ text: '' }).catch(() => undefined)
 let lastActivity: string | null = null
+let lastStart = controller.activityStart
 let lastDetails = controller.publishedActivity
 controller.onChange(() => {
   syncTracking()
   const activity = controller.activityName
   const details = controller.publishedActivity
-  const changed = activity !== lastActivity || details !== lastDetails
+  const changed = activity !== lastActivity || details !== lastDetails || lastStart !== controller.activityStart
+  lastStart = controller.activityStart
   if (!changed) return
   lastActivity = activity
   lastDetails = details
@@ -145,6 +150,9 @@ chrome.windows.onFocusChanged.addListener((id) => {
 chrome.windows.onRemoved.addListener((id) => {
   void ready.then((error) => { if (!error) tracker.onWindowRemoved(id) })
 })
+chrome.tabs.onCreated.addListener((tab) => {
+  if (tab.id !== undefined && !tab.incognito) openedAt.set(tab.id, Date.now())
+})
 chrome.tabs.onActivated.addListener((info) => {
   void ready.then((error) => { if (!error) tracker.onTabActivated(info) })
 })
@@ -158,9 +166,13 @@ chrome.tabs.onUpdated.addListener((id, change, tab) => {
   })
 })
 chrome.tabs.onRemoved.addListener((id, info) => {
+  openedAt.delete(id)
   void ready.then((error) => { if (!error) tracker.onTabRemoved(id, info.windowId) })
 })
 chrome.tabs.onReplaced.addListener((added, removed) => {
+  const start = openedAt.get(removed)
+  openedAt.delete(removed)
+  if (start !== undefined) openedAt.set(added, start)
   void ready.then((error) => { if (!error) tracker.onTabReplaced(added, removed) })
 })
 
