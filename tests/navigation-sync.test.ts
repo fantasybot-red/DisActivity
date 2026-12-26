@@ -20,7 +20,8 @@ test('rapid supported navigation replaces the status once; internal pages clear 
   let activate!: (info: { windowId: number; tabId: number }) => void
   const browser = {
     storage: { local: { ...area, async get() { return stored } }, session: area },
-    runtime: { getURL: () => `chrome-extension://${'e'.repeat(32)}/callback.html`, async sendMessage() {}, onMessage: event, onInstalled: event, onStartup: event },
+    declarativeNetRequest: { async updateSessionRules() {} },
+    runtime: { getManifest: () => ({ version: '0.0.103' }), getURL: () => `chrome-extension://${'e'.repeat(32)}/callback.html`, async sendMessage() {}, onMessage: event, onInstalled: event, onStartup: event },
     windows: { onFocusChanged: event, onRemoved: event, getLastFocused: async () => ({ id: 1, focused: true, type: 'normal' }) },
     tabs: { query: async () => [{ ...tab }], onActivated: { addListener(fn: typeof activate) { activate = fn } },
       onCreated: { addListener(fn: typeof created) { created = fn } }, onRemoved: event, onReplaced: event,

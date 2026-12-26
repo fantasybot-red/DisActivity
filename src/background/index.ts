@@ -1,4 +1,5 @@
 import { createDiscordApi } from '../lib/discord-api.ts'
+import { installDiscordHeaders } from './discord-headers.ts'
 import type { SocketFactory } from '../lib/gateway.ts'
 import { getDiagnosticLogger } from '../lib/diagnostics.ts'
 import { ACTIVITY_CHANGED, isCommand, isDiagnosticCommand } from '../shared/messages.ts'
@@ -204,6 +205,11 @@ const ready: Promise<string | null> = (async () => {
     await logger.init()
   } catch {
     /* diagnostics are optional */
+  }
+  try {
+    await installDiscordHeaders()
+  } catch {
+    return 'Could not configure Discord request headers. Reload the extension and check its permissions.'
   }
   try {
     await controller.init()

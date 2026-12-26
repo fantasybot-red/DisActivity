@@ -26,7 +26,8 @@ function createChrome() {
   })
   const chrome = {
     storage: { local: area(), session: area() },
-    runtime: {
+    declarativeNetRequest: { async updateSessionRules() {} },
+    runtime: { getManifest: () => ({ version: '0.0.103' }),
       id: 'test-extension-id',
       getURL: (path: string) => `chrome-extension://test-extension-id/${path}`,
       onMessage: event(),

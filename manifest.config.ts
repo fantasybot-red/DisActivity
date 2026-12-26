@@ -24,7 +24,7 @@ export default defineManifest({
     default_title: 'DisActivity: open popup',
   },
   // `tabs` lets the worker match the active tab URL to the bundled catalog.
-  permissions: ['storage', 'alarms', 'tabs', 'scripting'],
+  permissions: ['storage', 'alarms', 'tabs', 'scripting', 'declarativeNetRequestWithHostAccess'],
   host_permissions: ['https://*/*'],
   background: {
     service_worker: 'src/background/index.ts',
