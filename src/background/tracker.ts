@@ -8,7 +8,7 @@ interface TrackerDeps {
   getActiveTab(): Promise<ActiveTab | null | undefined>
   emit(url: string | null, tabId?: number): void
   paused?(reason: 'blur' | 'reload'): void
-  resumed?(): void
+  resumed?(fromEvent: boolean): void
 }
 
 /** Observes only the active tab of the focused normal window. No tab data is stored. */
@@ -17,6 +17,8 @@ export class Tracker {
   private revision = 0
   private windowId: number | undefined
   private blurred = false
+  private reconciling = false
+  private eventRead: number | undefined
   private tabId: number | undefined
   private url: string | null = null
   private publishedTabId: number | undefined
@@ -47,7 +49,13 @@ export class Tracker {
   }
 
   onTabActivated({ windowId }: { windowId: number }): void {
-    if (this.blurred || (this.windowId !== undefined && this.windowId !== windowId)) return
+    if (!this.enabled) return
+    if (this.blurred || this.windowId !== windowId) {
+      // Activation and focus events can arrive out of order. Only a browser
+      // query, not the event's window ID, can confirm what is now focused.
+      this.refresh()
+      return
+    }
     this.beginSwitch()
     this.refresh()
   }
@@ -55,6 +63,7 @@ export class Tracker {
   onTabUpdated(tabId: number, change: { url?: string; status?: string }, tab: { active: boolean; windowId: number; url?: string; pendingUrl?: string }): void {
     if (this.blurred) {
       if (tabId === this.publishedTabId && (tab.pendingUrl || (change.url && change.url !== this.url))) this.invalidate()
+      if (tab.active && (change.url !== undefined || change.status !== undefined)) this.refresh()
       return
     }
     if (!this.enabled || !tab.active || (this.windowId !== undefined && this.windowId !== tab.windowId)) return
@@ -95,17 +104,33 @@ export class Tracker {
     this.refresh()
   }
 
-  // A popup can open before Chrome delivers a focus or activation event.
+  // Repair missed focus/navigation events without needing a popup. Event reads
+  // always take priority over this periodic check.
   async reconcile(): Promise<void> {
-    if (!this.enabled) return
+    if (!this.enabled || this.reconciling || this.eventRead === this.revision) return
+    this.reconciling = true
     const revision = this.revision
-    const tab = await this.deps.getActiveTab().catch(() => null)
-    if (revision !== this.revision || !tab || tab.incognito || tab.pendingUrl) return
-    this.blurred = false
-    this.accept(tab)
+    try {
+      const tab = await this.deps.getActiveTab()
+      if (revision === this.revision) this.accept(tab, false)
+    } catch {
+      if (revision === this.revision) this.pauseForBlur()
+    } finally {
+      this.reconciling = false
+    }
   }
 
-  private accept(tab: ActiveTab): void {
+  private accept(tab: ActiveTab | null | undefined, fromEvent: boolean): void {
+    if (tab === undefined) {
+      this.pauseForBlur()
+      return
+    }
+    this.blurred = false
+    if (!tab || tab.incognito) {
+      this.tabId = undefined
+      this.publish(null)
+      return
+    }
     this.windowId = tab.windowId
     this.tabId = tab.id
     if (tab.pendingUrl) {
@@ -113,9 +138,12 @@ export class Tracker {
       else this.publish(null)
       return
     }
-    const url = tab.url
-    this.publish(url && /^https?:\/\//i.test(url) ? url : null, tab.id)
-    this.deps.resumed?.()
+    const url = tab.url && /^https?:\/\//i.test(tab.url) ? tab.url : null
+    if (!fromEvent && url && (url !== this.url || tab.id !== this.publishedTabId)) {
+      this.deps.paused?.('reload')
+    }
+    this.publish(url, tab.id)
+    this.deps.resumed?.(fromEvent)
   }
 
   private beginSwitch(): void {
@@ -130,22 +158,22 @@ export class Tracker {
     this.publish(null)
   }
 
+  private pauseForBlur(): void {
+    if (this.blurred) return
+    this.blurred = true
+    this.deps.paused?.('blur')
+  }
+
   private refresh(): void {
-    if (!this.enabled || this.blurred) return
+    if (!this.enabled) return
     const ticket = ++this.revision
+    this.eventRead = ticket
     void this.deps.getActiveTab().then((tab) => {
-      if (ticket !== this.revision) return
-      if (tab === undefined) {
-        this.deps.paused?.('blur')
-        return
-      }
-      if (!tab || tab.incognito || (this.windowId !== undefined && tab.windowId !== this.windowId)) {
-        this.publish(null)
-        return
-      }
-      this.accept(tab)
+      if (ticket === this.revision) this.accept(tab, true)
     }, () => {
-      if (ticket === this.revision) this.publish(null)
+      if (ticket === this.revision) this.pauseForBlur()
+    }).finally(() => {
+      if (this.eventRead === ticket) this.eventRead = undefined
     })
   }
 

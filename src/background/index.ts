@@ -1,4 +1,5 @@
 import { createDiscordApi } from '../lib/discord-api.ts'
+import { ALARM_RECOVER } from '../lib/constants.ts'
 import { installDiscordHeaders } from './discord-headers.ts'
 import type { SocketFactory } from '../lib/gateway.ts'
 import { getDiagnosticLogger } from '../lib/diagnostics.ts'
@@ -84,7 +85,9 @@ async function queryFocusedTab() {
   if (!window.focused) return undefined
   if (window.id === undefined || window.type !== 'normal' || window.incognito) return null
   const [tab] = await chrome.tabs.query({ active: true, windowId: window.id })
-  return tab ?? null
+  // Focus can move while the tab query is in flight. Do not sample that window.
+  const current = await chrome.windows.getLastFocused()
+  return current.focused && current.id === window.id && !current.incognito ? tab ?? null : undefined
 }
 
 function syncRichPresence(): void {
@@ -96,12 +99,15 @@ const tracker = new Tracker({
   paused: (reason) => {
     paused = true
     richPresence.pause()
+    controller.pausePresenceUpdates()
     if (reason === 'blur') controller.setFocused(false)
-    else controller.pausePresenceUpdates()
   },
-  resumed: () => {
+  resumed: (fromEvent) => {
     controller.setFocused(true)
-    if (!paused) return richPresence.refresh()
+    if (!paused) {
+      if (fromEvent) richPresence.refresh()
+      return
+    }
     paused = false
     controller.resumePresenceUpdates()
     syncRichPresence()
@@ -115,8 +121,19 @@ const tracker = new Tracker({
   },
 })
 
+// The sampler stops while unfocused or on an unsupported page. Keep a small
+// worker-only fallback so a missed event cannot strand it in that state.
+const TAB_RECHECK_MS = 2_000
+let tabRecheck: ReturnType<typeof setInterval> | undefined
+
 function syncTracking(): void {
   tracker.setEnabled(controller.connected)
+  if (controller.connected && tabRecheck === undefined) {
+    tabRecheck = setInterval(() => { void tracker.reconcile() }, TAB_RECHECK_MS)
+  } else if (!controller.connected && tabRecheck !== undefined) {
+    clearInterval(tabRecheck)
+    tabRecheck = undefined
+  }
   syncRichPresence()
   const title = controller.presenceShown
     ? 'DisActivity: sharing active website'
@@ -245,13 +262,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     return true
   }
   void ready
-    .then(async (initError) => {
-      if (initError) return { ok: false as const, error: initError }
-      if (message.type === 'getSnapshot' && controller.connected && !controller.presenceShown) {
-        await tracker.reconcile()
-      }
-      return controller.handle(message)
-    })
+    .then((initError) => initError ? { ok: false as const, error: initError } : controller.handle(message))
     .then(sendResponse)
     .catch(() => sendResponse({ ok: false, error: 'Something went wrong. Try again.' }))
   return true
@@ -259,7 +270,11 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   void ready
-    .then((initError) => (initError ? undefined : controller.onAlarm(alarm.name)))
+    .then((initError) => {
+      if (initError) return
+      if (alarm.name === ALARM_RECOVER) void tracker.reconcile()
+      return controller.onAlarm(alarm.name)
+    })
     .catch(() => undefined)
 })
 

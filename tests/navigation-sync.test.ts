@@ -4,7 +4,7 @@ import { PRESENCE_MIN_INTERVAL_MS } from '../src/background/controller.ts'
 
 // Exercise the actual service-worker listeners through to outbound gateway frames.
 test('rapid supported navigation replaces the status once; internal pages clear immediately', async (t) => {
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000_000 })
   const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
   const clientId = '123456789012345678'
   const stored = {
@@ -12,6 +12,9 @@ test('rapid supported navigation replaces the status once; internal pages clear 
     credentials: { clientId, accessToken: 'fixture', expiresAt: Date.now() + 3600000 },
   }
   const tab = { id: 7, active: true, windowId: 1, incognito: false, url: 'https://www.youtube.com/', status: 'complete' }
+  let windowFocused = true
+  let mediaTitle = ''
+  let focus!: (windowId: number) => void
   const event = { addListener() {} }
   const area = { async get() { return {} }, async set() {}, async remove() {}, async setAccessLevel() {} }
   type Listener = (id: number, change: { url?: string; status: string }, current: typeof tab) => void
@@ -22,13 +25,21 @@ test('rapid supported navigation replaces the status once; internal pages clear 
     storage: { local: { ...area, async get() { return stored } }, session: area },
     declarativeNetRequest: { async updateSessionRules() {} },
     runtime: { getManifest: () => ({ version: '0.0.103' }), getURL: () => `chrome-extension://${'e'.repeat(32)}/callback.html`, async sendMessage() {}, onMessage: event, onInstalled: event, onStartup: event },
-    windows: { onFocusChanged: event, onRemoved: event, getLastFocused: async () => ({ id: 1, focused: true, type: 'normal' }) },
+    windows: { onFocusChanged: { addListener(fn: typeof focus) { focus = fn } }, onRemoved: event,
+      getLastFocused: async () => ({ id: 1, focused: windowFocused, type: 'normal' }) },
     tabs: { query: async () => [{ ...tab }], onActivated: { addListener(fn: typeof activate) { activate = fn } },
       onCreated: { addListener(fn: typeof created) { created = fn } }, onRemoved: event, onReplaced: event,
       onUpdated: { addListener(fn: Listener) { update = fn } } },
     alarms: { create() {}, clear() {}, onAlarm: event },
     action: { async setBadgeText() {}, async setTitle() {} },
-    permissions: { contains: async () => false },
+    permissions: { contains: async () => mediaTitle !== '' },
+    scripting: { async executeScript({ args }: { args?: string[] }) {
+      // The local player reader receives only the URL; the upstream adapter
+      // receives the service name first. Function names are minified in dist.
+      if (args?.length !== 1 || args[0] !== tab.url) return []
+      return [{ result: { kind: 'watch', title: mediaTitle, channel: 'Fixture',
+        paused: true, live: false, duration: 120, currentTime: 30, playbackRate: 1 } }]
+    } },
   }
   let receive!: (packet: unknown) => void
   const frames: (string | null)[] = []
@@ -88,4 +99,30 @@ test('rapid supported navigation replaces the status once; internal pages clear 
   assert.deepEqual(starts, [1_000_000, 1_000_000, opened, 1_000_000])
   await navigate('chrome://settings/')
   assert.deepEqual(frames, ['YouTube', 'GitHub', 'YouTube', 'GitHub', null])
+
+  // Chrome sometimes delivers the unfocus event without a corresponding
+  // refocus event. No popup messages are sent in this test.
+  windowFocused = false
+  focus(-1)
+  await tick()
+  await navigate('https://www.youtube.com/watch?v=abc12345_XY')
+  mediaTitle = 'First video'
+  windowFocused = true
+  const beforeRecovery = frames.length
+  t.mock.timers.tick(2000)
+  await tick()
+  assert.ok(frames.length > beforeRecovery, 'the worker discovers a tab without any popup or refocus event')
+  t.mock.timers.tick(PRESENCE_MIN_INTERVAL_MS)
+  await tick()
+  assert.equal(frames.at(-1), 'First video')
+  mediaTitle = 'Next video'
+  t.mock.timers.tick(1000)
+  await tick()
+  t.mock.timers.tick(PRESENCE_MIN_INTERVAL_MS)
+  await tick()
+  assert.equal(frames.at(-1), 'Next video', 'the sampler detects playback changes without tab events')
+  const settled = frames.length
+  t.mock.timers.tick(3000)
+  await tick()
+  assert.equal(frames.length, settled, 'background reconciliation does not repeat unchanged presence')
 })

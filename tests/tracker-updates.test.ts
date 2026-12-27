@@ -10,12 +10,12 @@ const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 
 function rig() {
   const emitted: (string | null)[] = []
-  const pending: ((tab: ActiveTab | null) => void)[] = []
+  const pending: ((tab: ActiveTab | null | undefined) => void)[] = []
   const tracker = new Tracker({
     getActiveTab: () => new Promise((resolve) => pending.push(resolve)),
     emit: (url) => emitted.push(url),
   })
-  async function settle(active: ActiveTab | null) {
+  async function settle(active: ActiveTab | null | undefined) {
     const resolve = pending.shift()
     assert.ok(resolve, 'expected an active-tab read')
     resolve(active)
@@ -34,7 +34,8 @@ test('observes the focused window only and ignores inactive tabs and other windo
   tracker.onTabUpdated(4, { url: twitch }, { active: true, windowId: 2 })
   tracker.onTabActivated({ windowId: 2 })
   tracker.onWindowRemoved(2)
-  assert.equal(pending.length, 0)
+  assert.equal(pending.length, 1, 'activation can verify focus without trusting the event window')
+  await settle(tab(1, youtube))
   assert.deepEqual(emitted, [youtube])
   tracker.onFocusChanged(2)
   assert.deepEqual(emitted, [youtube])
@@ -50,7 +51,7 @@ test('blur retains the last activity, cancels stale reads and refreshes on refoc
   tracker.onFocusChanged(-1)
   await settle(tab(2, twitch))
   tracker.onTabActivated({ windowId: 1 })
-  assert.equal(pending.length, 0)
+  await settle(undefined)
   assert.deepEqual(emitted, [youtube])
   tracker.onFocusChanged(1)
   await settle(tab(1, youtube))
@@ -71,7 +72,8 @@ test('closing the retained tab, navigating away, or disabling tracking clears it
     if (action === 'navigate') tracker.onTabUpdated(1, { url: 'chrome://settings/' }, { active: true, windowId: 1 })
     if (action === 'disable') tracker.setEnabled(false)
     assert.deepEqual(emitted, [youtube, null])
-    assert.equal(pending.length, 0)
+    if (action !== 'disable') await settle(undefined)
+    assert.deepEqual(emitted, [youtube, null], 'an unfocused query cannot resume sharing')
   }
 })
 
@@ -129,7 +131,7 @@ test('same-page reload suspends the reader without clearing presence, then resum
   assert.deepEqual(events, [youtube, 'resume', 'pause', 'resume'])
 })
 
-test('popup reconciliation recovers a missed focus event but never revives a stale tab', async () => {
+test('background reconciliation recovers a missed focus event but never revives a stale tab', async () => {
   const { tracker, emitted, settle } = rig()
   tracker.setEnabled(true)
   await settle(null)
@@ -174,4 +176,29 @@ test('pending supported navigation waits for commit, then SPA and tab switches r
   tracker.onTabActivated({ windowId: 1 })
   await settle({ ...tab(3, twitch), incognito: true })
   assert.deepEqual(emitted, [youtube, twitch, next, youtube, null])
+})
+
+test('activation recovers a missed focus event without trusting the event window', async () => {
+  const { tracker, emitted, settle } = rig()
+  tracker.setEnabled(true)
+  await settle(tab(1, youtube))
+  tracker.onFocusChanged(-1)
+  tracker.onTabActivated({ windowId: 2 })
+  await settle(tab(2, twitch, 2))
+  assert.deepEqual(emitted, [youtube, twitch])
+})
+
+test('periodic reconciliation never overwrites a more recent activation', async () => {
+  const { tracker, emitted, pending, settle } = rig()
+  tracker.setEnabled(true)
+  await settle(tab(1, youtube))
+  const check = tracker.reconcile()
+  tracker.onTabActivated({ windowId: 1 })
+  await tracker.reconcile()
+  assert.equal(pending.length, 2)
+  pending[1](tab(2, twitch))
+  await tick()
+  pending[0](tab(1, youtube))
+  await check
+  assert.deepEqual(emitted, [youtube, twitch])
 })
